@@ -1040,3 +1040,19 @@ func TestFailoverClientGone(t *testing.T) {
 		require.False(t, failoverClientGone(nil))
 	})
 }
+
+func TestRetryTransientCapacityPoolPass(t *testing.T) {
+	transientErr := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true}
+	failed := map[int64]struct{}{1: {}, 2: {}, 99: {}}
+	transient := map[int64]struct{}{1: {}, 2: {}}
+
+	retryPass, canceled := retryTransientCapacityPoolPass(context.Background(), failed, transient, transientErr, 2, 10)
+	require.True(t, retryPass)
+	require.False(t, canceled)
+	require.Empty(t, transient)
+	require.Equal(t, map[int64]struct{}{99: {}}, failed, "permanent exclusions must remain intact")
+
+	retryPass, canceled = retryTransientCapacityPoolPass(context.Background(), map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, 11, 10)
+	require.False(t, retryPass)
+	require.False(t, canceled)
+}

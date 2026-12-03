@@ -195,7 +195,7 @@ func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) 
 		(!gjson.ValidBytes(upstreamBody) && isOpenAICapacityShedMessage(string(upstreamBody)))
 }
 
-const openAIRequestScopedRetryMaxDelay = 8 * time.Second
+const openAIRequestScopedRetryMaxDelay = 300 * time.Millisecond
 
 func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []byte) time.Duration {
 	type retryAfterValue struct {
@@ -392,10 +392,10 @@ func newOpenAIUpstreamFailoverError(
 		StatusCode:             statusCode,
 		ResponseBody:           responseBody,
 		ResponseHeaders:        responseHeaders.Clone(),
-		RetryableOnSameAccount: retryableOnSameAccount || requestScopedCapacity,
+		RetryableOnSameAccount: retryableOnSameAccount,
 		RequestScopedTransient: requestScopedCapacity,
 	}
-	if requestScopedCapacity {
+	if requestScopedCapacity && failoverErr.RetryableOnSameAccount {
 		failoverErr.SameAccountRetryDelay = openAIRequestScopedRetryDelay(responseHeaders, responseBody)
 	}
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, responseBody) {
