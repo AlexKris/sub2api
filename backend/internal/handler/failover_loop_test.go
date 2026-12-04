@@ -1043,16 +1043,36 @@ func TestFailoverClientGone(t *testing.T) {
 
 func TestRetryTransientCapacityPoolPass(t *testing.T) {
 	transientErr := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true}
+	hardErr := &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, RequestScopedTransient: false}
+
+	require.Equal(t, maxTransientCapacitySwitches, effectiveMaxAccountSwitches(10, transientErr))
+	require.Equal(t, 10, effectiveMaxAccountSwitches(10, hardErr))
+	require.Equal(t, 40, effectiveMaxAccountSwitches(40, transientErr))
+
+	require.Equal(t, 300*time.Millisecond, transientCapacityPoolPassDelayFor(0))
+	require.Equal(t, 600*time.Millisecond, transientCapacityPoolPassDelayFor(1))
+	require.Equal(t, 1000*time.Millisecond, transientCapacityPoolPassDelayFor(2))
+	require.Equal(t, 1000*time.Millisecond, transientCapacityPoolPassDelayFor(5))
+
 	failed := map[int64]struct{}{1: {}, 2: {}, 99: {}}
 	transient := map[int64]struct{}{1: {}, 2: {}}
+	passCount := 0
 
-	retryPass, canceled := retryTransientCapacityPoolPass(context.Background(), failed, transient, transientErr, 2, 10)
+	retryPass, canceled := retryTransientCapacityPoolPass(context.Background(), failed, transient, transientErr, 7, 10, &passCount)
 	require.True(t, retryPass)
 	require.False(t, canceled)
+	require.Equal(t, 1, passCount)
 	require.Empty(t, transient)
 	require.Equal(t, map[int64]struct{}{99: {}}, failed, "permanent exclusions must remain intact")
 
-	retryPass, canceled = retryTransientCapacityPoolPass(context.Background(), map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, 11, 10)
+	retryPass, canceled = retryTransientCapacityPoolPass(context.Background(), map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, maxTransientCapacitySwitches+1, 10, &passCount)
 	require.False(t, retryPass)
 	require.False(t, canceled)
+	require.Equal(t, 1, passCount)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	retryPass, canceled = retryTransientCapacityPoolPass(canceledCtx, map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, 14, 10, &passCount)
+	require.False(t, retryPass)
+	require.True(t, canceled)
 }

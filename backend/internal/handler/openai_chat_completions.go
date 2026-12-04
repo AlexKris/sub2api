@@ -163,6 +163,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
+	transientCapacityPassCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	transientCapacityFailedIDs := make(map[int64]struct{})
@@ -212,7 +213,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				return
 			} else {
 				if lastFailoverErr != nil {
-					if retryPass, canceled := retryTransientCapacityPoolPass(c.Request.Context(), failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
+					if retryPass, canceled := retryTransientCapacityPoolPass(c.Request.Context(), failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches, &transientCapacityPassCount); canceled {
 						return
 					} else if retryPass {
 						continue
@@ -386,7 +387,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						transientCapacityFailedIDs[account.ID] = struct{}{}
 					}
 					lastFailoverErr = failoverErr
-					if switchCount >= maxAccountSwitches {
+					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
+					if switchCount >= effectiveMaxSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -399,7 +401,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
 						zap.Int("switch_count", switchCount),
-						zap.Int("max_switches", maxAccountSwitches),
+						zap.Int("max_switches", effectiveMaxSwitches),
 					)
 					continue
 				}
