@@ -1211,9 +1211,9 @@ func TestCodexWSTransport_RealWorldToolCallsNullPrevIDTrailingTimingAndFullReuse
 			// response.completed, PLUS a trailing responsesapi.websocket_timing frame arriving while parked.
 			enqueue(
 				`{"type":"response.created","response":{"id":"resp_real_1","status":"in_progress","previous_response_id":null}}`,
-				`{"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"internal"}],"encrypted_content":"enc_own_1"}}`,
-				`{"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_exec_1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}`,
-				`{"type":"response.output_item.done","item":{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_patch_1","name":"apply_patch","input":"*** Begin Patch"}}`,
+				`{"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","status":"completed","metadata":{"turn_id":"t1"},"summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"internal"}],"encrypted_content":"enc_own_1"}}`,
+				`{"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","status":"completed","metadata":{"turn_id":"t1"},"call_id":"call_exec_1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}`,
+				`{"type":"response.output_item.done","item":{"id":"ctc_1","type":"custom_tool_call","status":"completed","metadata":{"turn_id":"t1"},"call_id":"call_patch_1","name":"apply_patch","input":"*** Begin Patch"}}`,
 				`{"type":"response.completed","response":{"id":"resp_real_1","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":8}}}`,
 				`{"type":"responsesapi.websocket_timing","timing":{"ms":12}}`,
 			)

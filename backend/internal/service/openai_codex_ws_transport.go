@@ -1183,6 +1183,7 @@ func canonicalCodexWSItemHashFromAny(v any) (codexWSItemDigest, string, bool) {
 	}
 	delete(m, "id")
 	delete(m, "status")
+	delete(m, "metadata")
 	delete(m, "internal_chat_message_metadata_passthrough")
 	itemType := strings.TrimSpace(firstNonEmptyString(m["type"]))
 	if itemType == "reasoning" {
