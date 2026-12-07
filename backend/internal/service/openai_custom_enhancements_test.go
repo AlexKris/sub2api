@@ -322,9 +322,9 @@ func TestCodexWSTransport_DeltaMatchingAndShuns(t *testing.T) {
 	shape1, ok := computeCodexWSTurnShape(turn1Raw)
 	require.True(t, ok)
 
-	out1, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"rs_1","type":"reasoning","status":"completed","encrypted_content":"enc1","summary":[]}`))
+	out1, _, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"rs_1","type":"reasoning","status":"completed","encrypted_content":"enc1","summary":[]}`))
 	require.True(t, ok)
-	out2, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 1","annotations":[],"logprobs":[]}]}`))
+	out2, _, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 1","annotations":[],"logprobs":[]}]}`))
 	require.True(t, ok)
 
 	kept := &keptCodexWSSocket{
@@ -340,7 +340,7 @@ func TestCodexWSTransport_DeltaMatchingAndShuns(t *testing.T) {
 	shape2, ok := computeCodexWSTurnShape(turn2Raw)
 	require.True(t, ok)
 
-	deltaMsg, missReason := buildCodexWSDeltaMessage(kept, shape2)
+	deltaMsg, missReason, _ := buildCodexWSDeltaMessage(kept, shape2)
 	require.Empty(t, missReason)
 	require.Equal(t, "response.create", gjson.GetBytes(deltaMsg, "type").String())
 	require.Equal(t, "resp_1", gjson.GetBytes(deltaMsg, "previous_response_id").String())
@@ -1340,4 +1340,65 @@ func TestCodexWSTransport_KeptPerAccountCapPeerCloseAndDirtyFrame(t *testing.T) 
 	got, miss := tr.takeKept("9\x00dirty")
 	require.Nil(t, got)
 	require.Equal(t, "dirty", miss)
+}
+
+func TestCodexWSTransport_PrefixMismatchStructuralDetail(t *testing.T) {
+	turn1Body := []byte(`{"model":"gpt-6.1-sol","stream":true,"store":false,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"SUPER_SECRET_USER_PROMPT"}]}]}`)
+	shape1, ok := computeCodexWSTurnShape(turn1Body)
+	require.True(t, ok)
+
+	rsDigest, rsSig, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"SECRET_THOUGHT"}],"encrypted_content":"enc_secret_blob"}`))
+	require.True(t, ok)
+	msgDigest, msgSig, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"msg_1","type":"message","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"SECRET_ASSISTANT_REPLY"}]}`))
+	require.True(t, ok)
+
+	kept := &keptCodexWSSocket{
+		lastResponseID: "resp_1",
+		fieldsHash:     shape1.fieldsHash,
+		inputHashes:    shape1.itemHashes,
+		inputSigs:      shape1.itemSigs,
+		outputHashes:   []codexWSItemDigest{rsDigest, msgDigest},
+		outputSigs:     []string{rsSig, msgSig},
+		outputSealed:   []bool{true, false},
+	}
+
+	// Case 1: assistant message echoed without "phase" -> reports key signature diff with zero plaintext.
+	turn2MissingPhase := []byte(`{"model":"gpt-6.1-sol","stream":true,"store":false,"input":[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"SUPER_SECRET_USER_PROMPT"}]},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"SECRET_THOUGHT"}],"encrypted_content":"enc_secret_blob"},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"SECRET_ASSISTANT_REPLY"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"FOLLOWUP_SECRET"}]}
+	]}`)
+	shape2, ok := computeCodexWSTurnShape(turn2MissingPhase)
+	require.True(t, ok)
+	_, miss, detail := buildCodexWSDeltaMessage(kept, shape2)
+	require.Equal(t, "prefix", miss)
+	require.Equal(t, "out:1/2:message[content,phase,role]->message[content,role]", detail)
+	require.NotContains(t, detail, "SECRET")
+
+	// Case 2: reasoning echoed with empty summary (stripped) -> reports expected message vs mismatched reasoning sig.
+	turn2ChangedReasoning := []byte(`{"model":"gpt-6.1-sol","stream":true,"store":false,"input":[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"SUPER_SECRET_USER_PROMPT"}]},
+		{"type":"reasoning","summary":[],"encrypted_content":"enc_secret_blob"},
+		{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"SECRET_ASSISTANT_REPLY"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"FOLLOWUP_SECRET"}]}
+	]}`)
+	shape3, ok := computeCodexWSTurnShape(turn2ChangedReasoning)
+	require.True(t, ok)
+	_, miss, detail = buildCodexWSDeltaMessage(kept, shape3)
+	require.Equal(t, "prefix", miss)
+	require.Equal(t, "out:1/2:message[content,phase,role]->reasoning[encrypted_content]", detail)
+	require.NotContains(t, detail, "SECRET")
+
+	// Case 3: earlier input item modified -> reports in:0/1 signature with zero plaintext.
+	turn2MutatedInput := []byte(`{"model":"gpt-6.1-sol","stream":true,"store":false,"input":[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"MUTATED_SECRET"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"FOLLOWUP_SECRET"}]}
+	]}`)
+	shape4, ok := computeCodexWSTurnShape(turn2MutatedInput)
+	require.True(t, ok)
+	_, miss, detail = buildCodexWSDeltaMessage(kept, shape4)
+	require.Equal(t, "prefix", miss)
+	require.Equal(t, "in:0/1:message[content,role]->message[content,role]", detail)
+	require.NotContains(t, detail, "SECRET")
 }

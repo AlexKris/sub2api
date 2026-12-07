@@ -61,6 +61,7 @@ type codexWSTurnShape struct {
 	payloadMap map[string]any
 	items      []any
 	itemHashes []codexWSItemDigest
+	itemSigs   []string // non-sensitive "type[k1,k2,...]" for miss=prefix logs
 }
 
 type keptCodexWSSocket struct {
@@ -75,7 +76,9 @@ type keptCodexWSSocket struct {
 	lastResponseID string
 	fieldsHash     [32]byte
 	inputHashes    []codexWSItemDigest
+	inputSigs      []string
 	outputHashes   []codexWSItemDigest
+	outputSigs     []string
 	outputSealed   []bool
 }
 
@@ -506,6 +509,7 @@ func (t *openAICodexWSTransport) roundTrip(
 	sessionKey := resolveCodexWSTransportSessionKey(account.ID, req.Header, rawBody)
 	var shape *codexWSTurnShape
 	missReason := "none"
+	missDetail := ""
 	if sessionKey == "" {
 		missReason = "no_key"
 	} else {
@@ -527,12 +531,14 @@ func (t *openAICodexWSTransport) roundTrip(
 		} else {
 			sendMsg := fullMsg
 			isDelta := false
-			if deltaMsg, deltaMiss := buildCodexWSDeltaMessage(kept, shape); deltaMiss == "" {
+			if deltaMsg, deltaMiss, deltaDetail := buildCodexWSDeltaMessage(kept, shape); deltaMiss == "" {
 				sendMsg = deltaMsg
 				isDelta = true
 				missReason = "none"
+				missDetail = ""
 			} else {
 				missReason = deltaMiss
+				missDetail = deltaDetail
 			}
 			if t.isTooBigShunned(account.ID, len(sendMsg)) {
 				kept.closeNormally()
@@ -540,7 +546,7 @@ func (t *openAICodexWSTransport) roundTrip(
 					return nil, false, nil
 				}
 			} else {
-				resp, err := t.runTurn(req, account, kept, sendMsg, shape, true, isDelta, missReason)
+				resp, err := t.runTurn(req, account, kept, sendMsg, shape, true, isDelta, missReason, missDetail)
 				if err == nil {
 					return resp, true, nil
 				}
@@ -551,6 +557,7 @@ func (t *openAICodexWSTransport) roundTrip(
 					return nil, true, err
 				}
 				missReason = "retry_fresh"
+				missDetail = ""
 			}
 		}
 	}
@@ -567,7 +574,7 @@ func (t *openAICodexWSTransport) roundTrip(
 		return nil, true, dialErr
 	}
 
-	resp, err := t.runTurn(req, account, kept, fullMsg, shape, false, false, missReason)
+	resp, err := t.runTurn(req, account, kept, fullMsg, shape, false, false, missReason, missDetail)
 	if err != nil {
 		if errors.Is(err, errCodexWSFallBackHTTP) || errors.Is(err, errCodexWSRetryFresh) {
 			return nil, false, nil
@@ -625,6 +632,7 @@ func (t *openAICodexWSTransport) runTurn(
 	reused bool,
 	isDelta bool,
 	missReason string,
+	missDetail string,
 ) (*http.Response, error) {
 	failBeforeOutput := func(err error) error {
 		kept.abort()
@@ -719,7 +727,11 @@ func (t *openAICodexWSTransport) runTurn(
 	if missReason == "" {
 		missReason = "none"
 	}
-	logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s bytes=%d", account.ID, mode, reused, missReason, len(msg))
+	if missDetail != "" {
+		logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s detail=%s bytes=%d", account.ID, mode, reused, missReason, missDetail, len(msg))
+	} else {
+		logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s bytes=%d", account.ID, mode, reused, missReason, len(msg))
+	}
 
 	return &http.Response{
 		Status:        "200 OK",
@@ -741,12 +753,13 @@ type codexWSSSEBody struct {
 	shape       *codexWSTurnShape
 	readTimeout time.Duration
 
-	pending []byte
-	output  []codexWSItemDigest
-	sealed  []bool
-	done    bool
-	parked  bool
-	closed  atomic.Bool
+	pending    []byte
+	output     []codexWSItemDigest
+	outputSigs []string
+	sealed     []bool
+	done       bool
+	parked     bool
+	closed     atomic.Bool
 }
 
 func (b *codexWSSSEBody) Read(p []byte) (int, error) {
@@ -788,8 +801,9 @@ func (b *codexWSSSEBody) observeFrame(kind string, frame []byte) {
 		if b.shape != nil {
 			item := gjson.GetBytes(frame, "item")
 			if item.IsObject() {
-				if digest, ok := canonicalCodexWSItemHashFromRaw([]byte(item.Raw)); ok {
+				if digest, sig, ok := canonicalCodexWSItemHashFromRaw([]byte(item.Raw)); ok {
 					b.output = append(b.output, digest)
+					b.outputSigs = append(b.outputSigs, sig)
 					b.sealed = append(b.sealed, strings.TrimSpace(item.Get("type").String()) == "reasoning")
 				} else {
 					b.shape = nil
@@ -807,12 +821,13 @@ func (b *codexWSSSEBody) observeFrame(kind string, frame []byte) {
 						b.shape = nil
 						return false
 					}
-					digest, ok := canonicalCodexWSItemHashFromRaw([]byte(item.Raw))
+					digest, sig, ok := canonicalCodexWSItemHashFromRaw([]byte(item.Raw))
 					if !ok {
 						b.shape = nil
 						return false
 					}
 					b.output = append(b.output, digest)
+					b.outputSigs = append(b.outputSigs, sig)
 					b.sealed = append(b.sealed, strings.TrimSpace(item.Get("type").String()) == "reasoning")
 					return true
 				})
@@ -822,7 +837,9 @@ func (b *codexWSSSEBody) observeFrame(kind string, frame []byte) {
 			b.kept.lastResponseID = respID
 			b.kept.fieldsHash = b.shape.fieldsHash
 			b.kept.inputHashes = b.shape.itemHashes
+			b.kept.inputSigs = b.shape.itemSigs
 			b.kept.outputHashes = b.output
+			b.kept.outputSigs = b.outputSigs
 			b.kept.outputSealed = b.sealed
 			b.parked = true
 			b.transport.putKept(b.kept)
@@ -1040,31 +1057,42 @@ func computeCodexWSTurnShape(body []byte) (*codexWSTurnShape, bool) {
 	copy(fieldsHash[:], h.Sum(nil))
 
 	itemHashes := make([]codexWSItemDigest, len(items))
+	itemSigs := make([]string, len(items))
 	for i, it := range items {
-		digest, itemOK := canonicalCodexWSItemHashFromAny(it)
+		digest, sig, itemOK := canonicalCodexWSItemHashFromAny(it)
 		if !itemOK {
 			return nil, false
 		}
 		itemHashes[i] = digest
+		itemSigs[i] = sig
 	}
 	return &codexWSTurnShape{
 		fieldsHash: fieldsHash,
 		payloadMap: payload,
 		items:      items,
 		itemHashes: itemHashes,
+		itemSigs:   itemSigs,
 	}, true
 }
 
-func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) ([]byte, string) {
+func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) ([]byte, string, string) {
 	if kept == nil || shape == nil || kept.lastResponseID == "" {
-		return nil, "no_prev_id"
+		return nil, "no_prev_id", ""
 	}
 	if kept.fieldsHash != shape.fieldsHash {
-		return nil, "fields"
+		return nil, "fields", ""
 	}
-	suffixStart, matched := matchCodexWSDeltaPrefix(kept.inputHashes, kept.outputHashes, kept.outputSealed, shape.itemHashes)
+	suffixStart, matched, detail := matchCodexWSDeltaPrefix(
+		kept.inputHashes,
+		kept.inputSigs,
+		kept.outputHashes,
+		kept.outputSigs,
+		kept.outputSealed,
+		shape.itemHashes,
+		shape.itemSigs,
+	)
 	if !matched || suffixStart >= len(shape.items) {
-		return nil, "prefix"
+		return nil, "prefix", detail
 	}
 	delta := make(map[string]any, len(shape.payloadMap)+2)
 	for k, v := range shape.payloadMap {
@@ -1075,23 +1103,33 @@ func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) 
 	delta["input"] = shape.items[suffixStart:]
 	encoded, err := json.Marshal(delta)
 	if err != nil {
-		return nil, "marshal"
+		return nil, "marshal", ""
 	}
-	return encoded, ""
+	return encoded, "", ""
+}
+
+func codexWSSigAt(sigs []string, idx int) string {
+	if idx >= 0 && idx < len(sigs) && sigs[idx] != "" {
+		return sigs[idx]
+	}
+	return "?"
 }
 
 func matchCodexWSDeltaPrefix(
 	prevInput []codexWSItemDigest,
+	prevInputSigs []string,
 	prevOutput []codexWSItemDigest,
+	prevOutputSigs []string,
 	prevOutputSealed []bool,
 	curr []codexWSItemDigest,
-) (int, bool) {
+	currSigs []string,
+) (int, bool, string) {
 	if len(curr) <= len(prevInput) {
-		return 0, false
+		return 0, false, fmt.Sprintf("len:%d+%d/%d", len(prevInput), len(prevOutput), len(curr))
 	}
 	for i := range prevInput {
 		if curr[i] != prevInput[i] {
-			return 0, false
+			return 0, false, fmt.Sprintf("in:%d/%d:%s->%s", i, len(prevInput), codexWSSigAt(prevInputSigs, i), codexWSSigAt(currSigs, i))
 		}
 	}
 	pos := len(prevInput)
@@ -1103,52 +1141,70 @@ func matchCodexWSDeltaPrefix(
 		if i < len(prevOutputSealed) && prevOutputSealed[i] {
 			continue
 		}
-		return 0, false
+		currSig := "eof"
+		if pos < len(curr) {
+			currSig = codexWSSigAt(currSigs, pos)
+		}
+		return 0, false, fmt.Sprintf("out:%d/%d:%s->%s", i, len(prevOutput), codexWSSigAt(prevOutputSigs, i), currSig)
 	}
-	return pos, pos < len(curr)
+	if pos >= len(curr) {
+		return pos, false, fmt.Sprintf("no_new:%d+%d/%d", len(prevInput), len(prevOutput), len(curr))
+	}
+	return pos, true, ""
 }
 
-func canonicalCodexWSItemHashFromRaw(raw []byte) (codexWSItemDigest, bool) {
+func canonicalCodexWSItemHashFromRaw(raw []byte) (codexWSItemDigest, string, bool) {
 	if len(raw) == 0 {
-		return codexWSItemDigest{}, false
+		return codexWSItemDigest{}, "", false
 	}
 	var decoded any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&decoded); err != nil {
-		return codexWSItemDigest{}, false
+		return codexWSItemDigest{}, "", false
 	}
 	return canonicalCodexWSItemHashFromAny(decoded)
 }
 
-func canonicalCodexWSItemHashFromAny(v any) (codexWSItemDigest, bool) {
+func canonicalCodexWSItemHashFromAny(v any) (codexWSItemDigest, string, bool) {
 	b, err := json.Marshal(v)
 	if err != nil {
-		return codexWSItemDigest{}, false
+		return codexWSItemDigest{}, "", false
 	}
 	var copied any
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	if err := dec.Decode(&copied); err != nil {
-		return codexWSItemDigest{}, false
+		return codexWSItemDigest{}, "", false
 	}
 	m, ok := copied.(map[string]any)
 	if !ok {
-		return codexWSItemDigest{}, false
+		return codexWSItemDigest{}, "", false
 	}
 	delete(m, "id")
 	delete(m, "status")
 	delete(m, "internal_chat_message_metadata_passthrough")
-	if strings.TrimSpace(firstNonEmptyString(m["type"])) == "reasoning" {
+	itemType := strings.TrimSpace(firstNonEmptyString(m["type"]))
+	if itemType == "reasoning" {
 		// normalizeOpenAIResponsesReasoningContentReplay strips reasoning.content on replay.
 		delete(m, "content")
 	}
-	cleaned := stripCodexWSVolatileItemFields(m)
+	cleaned, _ := stripCodexWSVolatileItemFields(m).(map[string]any)
 	canonicalBytes, err := json.Marshal(cleaned)
 	if err != nil {
-		return codexWSItemDigest{}, false
+		return codexWSItemDigest{}, "", false
 	}
-	return sha256.Sum256(canonicalBytes), true
+	keys := make([]string, 0, len(cleaned))
+	for k := range cleaned {
+		if k != "type" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	if itemType == "" {
+		itemType = "?"
+	}
+	return sha256.Sum256(canonicalBytes), itemType + "[" + strings.Join(keys, ",") + "]", true
 }
 
 func stripCodexWSVolatileItemFields(v any) any {

@@ -451,6 +451,100 @@ func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitTimeout(c *gin.Context, ac
 	return h.waitForSlotWithPingTimeout(c, "account", accountID, maxConcurrency, timeout, isStream, streamStarted, true)
 }
 
+// AcquireAccountSlotWithWaitContext waits for an account concurrency slot using only ctx,
+// without touching any HTTP ResponseWriter (safe for hijacked WebSocket connections).
+func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitContext(ctx context.Context, accountID int64, maxConcurrency int, timeout time.Duration) (func(), error) {
+	return h.waitForSlotWithContext(ctx, "account", accountID, maxConcurrency, timeout, true)
+}
+
+// AcquireUserSlotForAPIKeyWithWaitContext waits for a user concurrency slot using only ctx
+// and tracks API key concurrency without touching any HTTP ResponseWriter.
+func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWaitContext(ctx context.Context, userID int64, maxConcurrency int, apiKeyID int64, timeout time.Duration) (func(), error) {
+	releaseFunc, acquired, err := h.TryAcquireUserSlot(ctx, userID, maxConcurrency)
+	if err != nil {
+		return nil, err
+	}
+	if acquired {
+		return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
+	}
+
+	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
+	if queueLimit < 1 {
+		queueLimit = 1
+	}
+	canWait, err := h.IncrementWaitCount(ctx, userID, queueLimit)
+	if err != nil {
+		return nil, err
+	}
+	if !canWait {
+		return nil, &WaitQueueFullError{SlotType: "user"}
+	}
+	defer h.DecrementWaitCount(ctx, userID)
+
+	releaseFunc, err = h.waitForSlotWithContext(ctx, "user", userID, maxConcurrency, timeout, false)
+	if err != nil {
+		return nil, err
+	}
+	return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
+}
+
+func (h *ConcurrencyHelper) waitForSlotWithContext(ctx context.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, tryImmediate bool) (func(), error) {
+	if timeout <= 0 {
+		timeout = maxConcurrencyWait
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	tryAcquire := func() (func(), bool, error) {
+		var (
+			result *service.AcquireResult
+			err    error
+		)
+		if slotType == "user" {
+			result, err = h.concurrencyService.AcquireUserSlot(waitCtx, id, maxConcurrency)
+		} else {
+			result, err = h.concurrencyService.AcquireAccountSlot(waitCtx, id, maxConcurrency)
+		}
+		if err != nil {
+			if parentErr := ctx.Err(); parentErr != nil {
+				return nil, false, parentErr
+			}
+			if waitCtx.Err() != nil {
+				return nil, false, &ConcurrencyError{SlotType: slotType, IsTimeout: true}
+			}
+			return nil, false, err
+		}
+		return result.ReleaseFunc, result.Acquired, nil
+	}
+
+	if tryImmediate {
+		if release, acquired, err := tryAcquire(); err != nil || acquired {
+			return release, err
+		}
+	}
+
+	backoff := initialBackoff
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-waitCtx.Done():
+			if parentErr := ctx.Err(); parentErr != nil {
+				return nil, parentErr
+			}
+			return nil, &ConcurrencyError{SlotType: slotType, IsTimeout: true}
+
+		case <-timer.C:
+			if release, acquired, err := tryAcquire(); err != nil || acquired {
+				return release, err
+			}
+			backoff = nextBackoff(backoff)
+			timer.Reset(backoff)
+		}
+	}
+}
+
 // nextBackoff 计算下一次退避时间
 // 性能优化：使用指数退避 + 随机抖动，避免惊群效应
 // current: 当前退避时间
