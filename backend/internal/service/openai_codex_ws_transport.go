@@ -465,7 +465,7 @@ func (t *openAICodexWSTransport) dialKeptSocket(
 		if status != http.StatusUnauthorized && status != http.StatusForbidden && status != http.StatusTooManyRequests && status < 500 {
 			t.noteDialRefused(account.ID)
 		}
-		logOpenAIWSModeDebug("codex_ws_transport_dial_fallback account_id=%d status=%d cause=%s", account.ID, status, truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen))
+		logOpenAIWSModeInfo("codex_ws_transport_dial_fallback account_id=%d status=%d cause=%s", account.ID, status, truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen))
 		return nil, errCodexWSFallBackHTTP
 	}
 
@@ -551,13 +551,20 @@ func (t *openAICodexWSTransport) runTurn(
 			})
 		case "error":
 			kept.closeNormally()
+			if synthResp, fallback := synthesizeCodexWSErrorHTTPResponse(req, respHeader, frame); !fallback && synthResp != nil {
+				if !reused || isCodexWSAccountFailoverError(frame) {
+					logOpenAIWSModeInfo(
+						"codex_ws_transport_error account_id=%d reused=%v status=%d code=%s",
+						account.ID,
+						reused,
+						synthResp.StatusCode,
+						normalizeOpenAIWSLogValue(gjson.GetBytes(frame, "error.code").String()),
+					)
+					return synthResp, nil
+				}
+			}
 			if reused {
 				return nil, errCodexWSRetryFresh
-			}
-			if synthResp, fallback := synthesizeCodexWSErrorHTTPResponse(req, respHeader, frame); fallback {
-				return nil, errCodexWSFallBackHTTP
-			} else if synthResp != nil {
-				return synthResp, nil
 			}
 			return nil, errCodexWSFallBackHTTP
 		}
@@ -576,6 +583,12 @@ func (t *openAICodexWSTransport) runTurn(
 			break
 		}
 	}
+
+	mode := "full"
+	if reused {
+		mode = "delta"
+	}
+	logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s bytes=%d", account.ID, mode, len(msg))
 
 	return &http.Response{
 		Status:        "200 OK",
@@ -1070,6 +1083,15 @@ func applyCodexRateLimitEventHeaders(h http.Header, frame []byte) {
 			}
 			set(pre+"reset-after-seconds", strconv.FormatInt(delta, 10))
 		}
+	}
+}
+
+func isCodexWSAccountFailoverError(frame []byte) bool {
+	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(frame, "error.code").String())) {
+	case "server_is_overloaded", "slow_down", "rate_limit_exceeded", "usage_limit_reached":
+		return true
+	default:
+		return false
 	}
 }
 

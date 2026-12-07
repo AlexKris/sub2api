@@ -10,7 +10,7 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
 	applyCodexCookiesToRequest(request, account)
-	if s.pluginManager == nil {
+	if s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account) {
 		if response, handled, err := s.tryOpenAICodexWSTransport(request, proxyURL, account); handled {
 			recordCodexCookiesFromResponse(account, request, response)
 			return response, err

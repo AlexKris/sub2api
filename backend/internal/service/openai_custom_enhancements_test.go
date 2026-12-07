@@ -918,3 +918,166 @@ func TestOpenAICompactGuard_TripsResetsAndExpires(t *testing.T) {
 	held, _ = guard.check(2, "thread-1", "gpt-5.4")
 	require.False(t, held)
 }
+
+func TestCodexWSTransport_ActiveWithNonNilIdlePluginManager(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	wsConn := &openAIWSCaptureConn{
+		events: [][]byte{
+			[]byte(`{"type":"response.created","response":{"id":"resp_pm_idle","status":"in_progress","previous_response_id":null}}`),
+			[]byte(`{"type":"response.output_text.delta","delta":"via ws with idle plugin manager"}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_pm_idle","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":4}}}`),
+		},
+	}
+	var dialCount atomic.Int32
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			dialCount.Add(1)
+			return wsConn
+		},
+	}
+	defer wsTransport.Close()
+
+	httpCalls := 0
+	httpUpstream := &customHTTPUpstreamStub{
+		doFunc: func(req *http.Request) (*http.Response, error) {
+			httpCalls++
+			return nil, errors.New("unexpected plain HTTP fallback when WS upgrade is eligible")
+		},
+	}
+	account := &Account{
+		ID:          6204,
+		Name:        "oauth-idle-pm",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	pm := &PluginManager{}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     httpUpstream,
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+	svc.SetPluginManager(pm)
+
+	reqBody := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"test","input":[{"type":"message","role":"user","content":"hello"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+
+	result, err := svc.Forward(context.Background(), c, account, reqBody)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, int32(1), dialCount.Load(), "non-nil idle PluginManager must still allow HTTP-to-WS upgrade")
+	require.Equal(t, 0, httpCalls)
+	require.Contains(t, rec.Body.String(), "via ws with idle plugin manager")
+
+	// When an OpenAI OAuth plugin route IS active for this account, plugin routing takes precedence over WS upgrade.
+	pm.route.Store(&pluginRoute{rolloutPercent: 100, unavailable: "simulated-plugin-route"})
+	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodPost, chatgptCodexURL, bytes.NewReader(reqBody))
+	require.NoError(t, reqErr)
+	_, err = svc.doOpenAIUpstream(req, "", account)
+	require.ErrorContains(t, err, "simulated-plugin-route")
+	require.Equal(t, int32(1), dialCount.Load(), "active OpenAI OAuth plugin route must bypass WS auto-upgrade")
+}
+
+func TestCodexWSTransport_ReusedDeltaOverloadFailsOverWithoutFreshDial(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	wsConn1 := &openAIWSCaptureConn{
+		events: [][]byte{
+			// Turn 1 succeeds and parks socket.
+			[]byte(`{"type":"response.created","response":{"id":"resp_reuse_1","status":"in_progress","previous_response_id":null}}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a1","annotations":[]}]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_reuse_1","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a1","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":2}}}`),
+			// Turn 2 delta receives server_is_overloaded -> must fail over immediately without fresh dial.
+			[]byte(`{"type":"error","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+		},
+	}
+	var dialCount atomic.Int32
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			if dialCount.Add(1) == 1 {
+				return wsConn1
+			}
+			return &openAIWSCaptureConn{}
+		},
+	}
+	defer wsTransport.Close()
+
+	httpCalls := 0
+	httpUpstream := &customHTTPUpstreamStub{
+		doFunc: func(req *http.Request) (*http.Response, error) {
+			httpCalls++
+			return nil, errors.New("unexpected HTTP call")
+		},
+	}
+	account := &Account{
+		ID:          6205,
+		Name:        "oauth-reuse-overload",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     httpUpstream,
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+	svc.SetPluginManager(&PluginManager{})
+
+	call := func(body string) error {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+		c.Request.Header.Set("session_id", "reuse-overload-sess")
+		_, err := svc.Forward(context.Background(), c, account, []byte(body))
+		return err
+	}
+
+	require.NoError(t, call(`{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-reuse-1","input":[{"type":"message","role":"user","content":"q1"}]}`))
+	err := call(`{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-reuse-1","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a1"}]},{"type":"message","role":"user","content":"q2"}]}`)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusServiceUnavailable, failoverErr.StatusCode)
+	require.Equal(t, int32(1), dialCount.Load(), "overloaded reused delta socket must fail over to another account instead of redialing the same account")
+	require.Equal(t, 0, httpCalls)
+}
