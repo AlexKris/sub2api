@@ -3,7 +3,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -338,8 +340,8 @@ func TestCodexWSTransport_DeltaMatchingAndShuns(t *testing.T) {
 	shape2, ok := computeCodexWSTurnShape(turn2Raw)
 	require.True(t, ok)
 
-	deltaMsg, matched := buildCodexWSDeltaMessage(kept, shape2)
-	require.True(t, matched)
+	deltaMsg, missReason := buildCodexWSDeltaMessage(kept, shape2)
+	require.Empty(t, missReason)
 	require.Equal(t, "response.create", gjson.GetBytes(deltaMsg, "type").String())
 	require.Equal(t, "resp_1", gjson.GetBytes(deltaMsg, "previous_response_id").String())
 	require.Len(t, gjson.GetBytes(deltaMsg, "input").Array(), 1)
@@ -1080,4 +1082,262 @@ func TestCodexWSTransport_ReusedDeltaOverloadFailsOverWithoutFreshDial(t *testin
 	require.Equal(t, http.StatusServiceUnavailable, failoverErr.StatusCode)
 	require.Equal(t, int32(1), dialCount.Load(), "overloaded reused delta socket must fail over to another account instead of redialing the same account")
 	require.Equal(t, 0, httpCalls)
+}
+
+type openAIWSReaderLoopCaptureConn struct {
+	mu      sync.Mutex
+	writes  [][]byte
+	onWrite func(turnIdx int)
+	readCh  chan []byte
+	closeCh chan struct{}
+	once    sync.Once
+}
+
+func newOpenAIWSReaderLoopCaptureConn() *openAIWSReaderLoopCaptureConn {
+	return &openAIWSReaderLoopCaptureConn{
+		readCh:  make(chan []byte, 32),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (c *openAIWSReaderLoopCaptureConn) RequiresReaderLoop() bool { return true }
+
+func (c *openAIWSReaderLoopCaptureConn) WriteJSON(_ context.Context, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.writes = append(c.writes, b)
+	turnIdx := len(c.writes)
+	cb := c.onWrite
+	c.mu.Unlock()
+	if cb != nil {
+		cb(turnIdx)
+	}
+	return nil
+}
+
+func (c *openAIWSReaderLoopCaptureConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	select {
+	case msg, ok := <-c.readCh:
+		if !ok {
+			return nil, io.EOF
+		}
+		return msg, nil
+	case <-c.closeCh:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *openAIWSReaderLoopCaptureConn) Ping(context.Context) error { return nil }
+
+func (c *openAIWSReaderLoopCaptureConn) Close() error {
+	c.once.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *openAIWSReaderLoopCaptureConn) CloseNow() error { return c.Close() }
+
+func TestCodexWSTransport_RealWorldToolCallsNullPrevIDTrailingTimingAndFullReuse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	wsConn := newOpenAIWSReaderLoopCaptureConn()
+	var dialCount atomic.Int32
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			dialCount.Add(1)
+			return wsConn
+		},
+	}
+	defer wsTransport.Close()
+
+	account := &Account{
+		ID:          6206,
+		Name:        "oauth-real-tool-delta",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     &httpUpstreamRecorder{},
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+	svc.SetPluginManager(&PluginManager{})
+
+	enqueue := func(frames ...string) {
+		for _, f := range frames {
+			wsConn.readCh <- []byte(f)
+		}
+	}
+
+	call := func(body string) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+		res, err := svc.Forward(context.Background(), c, account, []byte(body))
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return rec.Body.String()
+	}
+
+	// Respond to each turn only after WriteJSON delivers the request, matching a real WS server.
+	wsConn.onWrite = func(turnIdx int) {
+		switch turnIdx {
+		case 1:
+			// Turn 1: returns reasoning (with content), function_call (call_*), custom_tool_call (call_*),
+			// response.completed, PLUS a trailing responsesapi.websocket_timing frame arriving while parked.
+			enqueue(
+				`{"type":"response.created","response":{"id":"resp_real_1","status":"in_progress","previous_response_id":null}}`,
+				`{"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"internal"}],"encrypted_content":"enc_own_1"}}`,
+				`{"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_exec_1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}`,
+				`{"type":"response.output_item.done","item":{"id":"ctc_1","type":"custom_tool_call","status":"completed","call_id":"call_patch_1","name":"apply_patch","input":"*** Begin Patch"}}`,
+				`{"type":"response.completed","response":{"id":"resp_real_1","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":8}}}`,
+				`{"type":"responsesapi.websocket_timing","timing":{"ms":12}}`,
+			)
+		case 2:
+			// Real ChatGPT (store=false) responds with previous_response_id:null in response.created.
+			enqueue(
+				`{"type":"response.created","response":{"id":"resp_real_2","status":"in_progress","previous_response_id":null}}`,
+				`{"type":"response.output_item.done","item":{"id":"msg_2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"all green","annotations":[]}]}}`,
+				`{"type":"response.completed","response":{"id":"resp_real_2","status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":3}}}`,
+			)
+		case 3:
+			enqueue(
+				`{"type":"response.created","response":{"id":"resp_real_3","status":"in_progress","previous_response_id":null}}`,
+				`{"type":"response.output_text.delta","delta":"model switched on kept socket"}`,
+				`{"type":"response.completed","response":{"id":"resp_real_3","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":5}}}`,
+			)
+		}
+	}
+
+	turn1Body := `{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-real-tools-1","input":[{"type":"message","role":"user","content":"run tests"}]}`
+	sse1 := call(turn1Body)
+	require.Contains(t, sse1, "resp_real_1")
+
+	// Wait for readerLoop to buffer the trailing timing frame into readerLoopResults while parked.
+	wsTransport.mu.Lock()
+	require.Len(t, wsTransport.kept, 1)
+	var parkedConn *openAIWSConn
+	for _, k := range wsTransport.kept {
+		parkedConn = k.conn
+	}
+	wsTransport.mu.Unlock()
+	require.Eventually(t, parkedConn.readerLoopPending, time.Second, 5*time.Millisecond)
+
+	// Turn 2: replays reasoning + function_call + custom_tool_call + new tool outputs.
+	turn2Body := `{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-real-tools-1","input":[` +
+		`{"type":"message","role":"user","content":"run tests"},` +
+		`{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"thinking"}],"content":[{"type":"reasoning_text","text":"internal"}],"encrypted_content":"enc_own_1"},` +
+		`{"type":"function_call","id":"fc_1","call_id":"call_exec_1","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"},` +
+		`{"type":"custom_tool_call","id":"ctc_1","call_id":"call_patch_1","name":"apply_patch","input":"*** Begin Patch"},` +
+		`{"type":"function_call_output","call_id":"call_exec_1","output":"ok"},` +
+		`{"type":"custom_tool_call_output","call_id":"call_patch_1","output":"patched"}` +
+		`]}`
+	sse2 := call(turn2Body)
+	require.Contains(t, sse2, "all green")
+
+	// Turn 3: changes model -> fieldsHash misses delta, but MUST reuse the parked socket to send full.
+	turn3Body := `{"model":"gpt-5.5","stream":true,"instructions":"be brief","prompt_cache_key":"pck-real-tools-1","input":[{"type":"message","role":"user","content":"new model"}]}`
+	sse3 := call(turn3Body)
+	require.Contains(t, sse3, "model switched on kept socket")
+
+	require.Equal(t, int32(1), dialCount.Load(), "all 3 turns (initial, tool delta, and delta-miss full) must share 1 WS socket")
+
+	wsConn.mu.Lock()
+	require.Len(t, wsConn.writes, 3)
+	turn2Wire := string(wsConn.writes[1])
+	turn3Wire := string(wsConn.writes[2])
+	wsConn.mu.Unlock()
+
+	require.Equal(t, "resp_real_1", gjson.Get(turn2Wire, "previous_response_id").String(), "Turn 2 must send previous_response_id delta despite trailing timing and null previous_response_id echo")
+	turn2Input := gjson.Get(turn2Wire, "input").Array()
+	require.Len(t, turn2Input, 2, "Turn 2 delta must contain only the 2 new tool outputs")
+	require.Equal(t, "call_exec_1", turn2Input[0].Get("call_id").String(), "function_call_output call_id must stay unmodified")
+	require.Equal(t, "call_patch_1", turn2Input[1].Get("call_id").String(), "custom_tool_call_output call_id must stay unmodified")
+
+	require.False(t, gjson.Get(turn3Wire, "previous_response_id").Exists(), "Turn 3 after model switch must send full payload without previous_response_id")
+	require.Len(t, gjson.Get(turn3Wire, "input").Array(), 1)
+}
+
+func TestCodexWSTransport_KeptPerAccountCapPeerCloseAndDirtyFrame(t *testing.T) {
+	tr := newOpenAICodexWSTransport(time.Second, time.Second, time.Second)
+	defer tr.Close()
+
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+	tr.nowFunc = func() time.Time { return now }
+
+	// Park openAICodexWSMaxKeptPerAccount + 2 sockets for account 7 -> oldest 2 must be evicted.
+	for i := range openAICodexWSMaxKeptPerAccount + 2 {
+		now = now.Add(time.Second)
+		raw := newOpenAIWSReaderLoopCaptureConn()
+		conn := newOpenAIWSConn(fmt.Sprintf("cap-%d", i), 7, raw, nil)
+		tr.putKept(&keptCodexWSSocket{
+			key:       fmt.Sprintf("7\x00sess-%d", i),
+			accountID: 7,
+			conn:      conn,
+			openedAt:  now,
+		})
+	}
+	tr.mu.Lock()
+	require.Len(t, tr.kept, openAICodexWSMaxKeptPerAccount)
+	_, hasOldest := tr.kept["7\x00sess-0"]
+	_, hasNewest := tr.kept[fmt.Sprintf("7\x00sess-%d", openAICodexWSMaxKeptPerAccount+1)]
+	tr.mu.Unlock()
+	require.False(t, hasOldest, "oldest per-account socket must be evicted")
+	require.True(t, hasNewest)
+
+	// Peer closing a parked socket must evict it immediately via onPeerClosed.
+	peerRaw := newOpenAIWSReaderLoopCaptureConn()
+	peerConn := newOpenAIWSConn("peer-close", 8, peerRaw, nil)
+	tr.putKept(&keptCodexWSSocket{
+		key:       "8\x00peer-close",
+		accountID: 8,
+		conn:      peerConn,
+		openedAt:  now,
+	})
+	close(peerRaw.readCh)
+	require.Eventually(t, func() bool {
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		_, ok := tr.kept["8\x00peer-close"]
+		return !ok
+	}, time.Second, 5*time.Millisecond, "peer-closed parked socket must be evicted immediately")
+
+	// Unexpected non-telemetry frame while parked must be rejected as dirty.
+	dirtyRaw := newOpenAIWSReaderLoopCaptureConn()
+	dirtyConn := newOpenAIWSConn("dirty", 9, dirtyRaw, nil)
+	tr.putKept(&keptCodexWSSocket{
+		key:       "9\x00dirty",
+		accountID: 9,
+		conn:      dirtyConn,
+		openedAt:  now,
+	})
+	dirtyRaw.readCh <- []byte(`{"type":"response.output_text.delta","delta":"unexpected"}`)
+	require.Eventually(t, dirtyConn.readerLoopPending, time.Second, 5*time.Millisecond)
+	got, miss := tr.takeKept("9\x00dirty")
+	require.Nil(t, got)
+	require.Equal(t, "dirty", miss)
 }

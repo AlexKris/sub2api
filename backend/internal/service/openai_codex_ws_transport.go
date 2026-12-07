@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	openAICodexWSBetaHeader     = "responses_websockets=2026-02-06"
-	openAICodexWSMaxBodyBytes   = 16 << 20 // 16 MiB safety cap; larger bodies go straight to HTTP
-	openAICodexWSPreludeLimit   = 8
-	openAICodexWSIdleTTL        = 10 * time.Minute
-	openAICodexWSMaxKeptSockets = 256
-	openAICodexWSTooBigShunTTL  = 10 * time.Minute
-	openAICodexWSDialShunTTL    = 30 * time.Second
+	openAICodexWSBetaHeader        = "responses_websockets=2026-02-06"
+	openAICodexWSMaxBodyBytes      = 16 << 20 // 16 MiB safety cap; larger bodies go straight to HTTP
+	openAICodexWSPreludeLimit      = 8
+	openAICodexWSIdleTTL           = 10 * time.Minute
+	openAICodexWSMaxKeptSockets    = 64
+	openAICodexWSMaxKeptPerAccount = 16
+	openAICodexWSTooBigShunTTL     = 10 * time.Minute
+	openAICodexWSDialShunTTL       = 30 * time.Second
 )
 
 type openAISkipCodexWSTransportCtxKey struct{}
@@ -69,6 +70,7 @@ type keptCodexWSSocket struct {
 	handshakeHeaders http.Header
 	openedAt         time.Time
 	lastUsedAt       time.Time
+	idleTimer        *time.Timer
 
 	lastResponseID string
 	fieldsHash     [32]byte
@@ -143,11 +145,18 @@ func (t *openAICodexWSTransport) Close() {
 	t.mu.Lock()
 	sockets := make([]*keptCodexWSSocket, 0, len(t.kept))
 	for k, s := range t.kept {
+		if s != nil && s.idleTimer != nil {
+			s.idleTimer.Stop()
+			s.idleTimer = nil
+		}
 		delete(t.kept, k)
 		sockets = append(sockets, s)
 	}
 	t.mu.Unlock()
 	for _, s := range sockets {
+		if s != nil && s.conn != nil {
+			s.conn.onPeerClosed.Store(nil)
+		}
 		s.abort()
 	}
 }
@@ -291,26 +300,96 @@ func (t *openAICodexWSTransport) noteDialRefused(accountID int64) {
 	shun.dialUntil = now.Add(openAICodexWSDialShunTTL)
 }
 
-func (t *openAICodexWSTransport) takeKept(key string) *keptCodexWSSocket {
+func (t *openAICodexWSTransport) dropKept(k *keptCodexWSSocket) {
+	if t == nil || k == nil || k.key == "" {
+		return
+	}
+	removed := false
+	t.mu.Lock()
+	if t.kept[k.key] == k {
+		delete(t.kept, k.key)
+		if k.idleTimer != nil {
+			k.idleTimer.Stop()
+			k.idleTimer = nil
+		}
+		removed = true
+	}
+	t.mu.Unlock()
+	if removed {
+		if k.conn != nil {
+			k.conn.onPeerClosed.Store(nil)
+		}
+		k.closeNormally()
+	}
+}
+
+// drainIdleCodexWSTelemetry drains any harmless trailing telemetry frames
+// buffered by openAIWSConn's background reader loop while the socket was parked.
+// Returns (true, "") if clean and ready for reuse, or (false, reason) if closed or dirty.
+func drainIdleCodexWSTelemetry(conn *openAIWSConn) (bool, string) {
+	if conn == nil || conn.isClosed() || conn.isUnusable() {
+		return false, "closed"
+	}
+	if !conn.hasReaderLoop() {
+		return true, ""
+	}
+	for range 8 {
+		select {
+		case payload, ok := <-conn.readerLoopResults:
+			if !ok {
+				return false, "closed"
+			}
+			trimmed := bytes.TrimSpace(payload)
+			if len(trimmed) == 0 {
+				continue
+			}
+			kind := strings.TrimSpace(gjson.GetBytes(trimmed, "type").String())
+			switch kind {
+			case "responsesapi.websocket_timing", "codex.rate_limits", "codex.response.metadata":
+				continue
+			default:
+				return false, "dirty"
+			}
+		default:
+			return true, ""
+		}
+	}
+	if conn.readerLoopPending() {
+		return false, "dirty"
+	}
+	return true, ""
+}
+
+func (t *openAICodexWSTransport) takeKept(key string) (*keptCodexWSSocket, string) {
 	if t == nil || key == "" {
-		return nil
+		return nil, "no_key"
 	}
 	now := t.nowFunc()
 	t.mu.Lock()
 	k := t.kept[key]
 	if k != nil {
 		delete(t.kept, key)
+		if k.idleTimer != nil {
+			k.idleTimer.Stop()
+			k.idleTimer = nil
+		}
 	}
 	t.mu.Unlock()
 	if k == nil {
-		return nil
+		return nil, "no_kept"
 	}
-	if k.conn == nil || k.conn.isClosed() || k.conn.isUnusable() || k.conn.readerLoopPending() ||
-		now.Sub(k.lastUsedAt) > openAICodexWSIdleTTL || now.Sub(k.openedAt) >= openAIWSConnMaxAge {
+	if k.conn != nil {
+		k.conn.onPeerClosed.Store(nil)
+	}
+	if now.Sub(k.lastUsedAt) > openAICodexWSIdleTTL || now.Sub(k.openedAt) >= openAIWSConnMaxAge {
 		k.closeNormally()
-		return nil
+		return nil, "expired"
 	}
-	return k
+	if clean, reason := drainIdleCodexWSTelemetry(k.conn); !clean {
+		k.closeNormally()
+		return nil, reason
+	}
+	return k, ""
 }
 
 func (t *openAICodexWSTransport) putKept(k *keptCodexWSSocket) {
@@ -328,37 +407,72 @@ func (t *openAICodexWSTransport) putKept(k *keptCodexWSSocket) {
 	k.lastUsedAt = now
 
 	var evicted []*keptCodexWSSocket
+	evictEntry := func(key string, entry *keptCodexWSSocket) {
+		delete(t.kept, key)
+		if entry != nil {
+			if entry.idleTimer != nil {
+				entry.idleTimer.Stop()
+				entry.idleTimer = nil
+			}
+			evicted = append(evicted, entry)
+		}
+	}
+
 	t.mu.Lock()
 	if old := t.kept[k.key]; old != nil && old != k {
-		evicted = append(evicted, old)
+		evictEntry(k.key, old)
+	}
+	// Sweep expired/closed sockets first and count remaining sockets for this account.
+	accountCount := 0
+	var oldestAcctKey string
+	var oldestAcctTime time.Time
+	for key, entry := range t.kept {
+		if entry == nil || entry.conn == nil || entry.conn.isClosed() ||
+			now.Sub(entry.lastUsedAt) > openAICodexWSIdleTTL || now.Sub(entry.openedAt) >= openAIWSConnMaxAge {
+			evictEntry(key, entry)
+			continue
+		}
+		if entry.accountID == k.accountID {
+			accountCount++
+			if oldestAcctKey == "" || entry.lastUsedAt.Before(oldestAcctTime) {
+				oldestAcctKey = key
+				oldestAcctTime = entry.lastUsedAt
+			}
+		}
+	}
+	if accountCount >= openAICodexWSMaxKeptPerAccount && oldestAcctKey != "" {
+		evictEntry(oldestAcctKey, t.kept[oldestAcctKey])
 	}
 	if len(t.kept) >= openAICodexWSMaxKeptSockets {
+		var oldestKey string
+		var oldestTime time.Time
 		for key, entry := range t.kept {
-			if entry == nil || entry.conn == nil || entry.conn.isClosed() ||
-				now.Sub(entry.lastUsedAt) > openAICodexWSIdleTTL || now.Sub(entry.openedAt) >= openAIWSConnMaxAge {
-				delete(t.kept, key)
-				evicted = append(evicted, entry)
+			if oldestKey == "" || entry.lastUsedAt.Before(oldestTime) {
+				oldestKey = key
+				oldestTime = entry.lastUsedAt
 			}
 		}
-		if len(t.kept) >= openAICodexWSMaxKeptSockets {
-			var oldestKey string
-			var oldestTime time.Time
-			for key, entry := range t.kept {
-				if oldestKey == "" || entry.lastUsedAt.Before(oldestTime) {
-					oldestKey = key
-					oldestTime = entry.lastUsedAt
-				}
-			}
-			if oldestKey != "" {
-				evicted = append(evicted, t.kept[oldestKey])
-				delete(t.kept, oldestKey)
-			}
+		if oldestKey != "" {
+			evictEntry(oldestKey, t.kept[oldestKey])
 		}
 	}
+	if k.idleTimer != nil {
+		k.idleTimer.Stop()
+	}
+	k.idleTimer = time.AfterFunc(openAICodexWSIdleTTL, func() { t.dropKept(k) })
 	t.kept[k.key] = k
 	t.mu.Unlock()
 
+	drop := func() { t.dropKept(k) }
+	k.conn.onPeerClosed.Store(&drop)
+	if k.conn.isClosed() {
+		t.dropKept(k)
+	}
+
 	for _, e := range evicted {
+		if e != nil && e.conn != nil {
+			e.conn.onPeerClosed.Store(nil)
+		}
 		e.closeNormally()
 	}
 }
@@ -391,20 +505,42 @@ func (t *openAICodexWSTransport) roundTrip(
 
 	sessionKey := resolveCodexWSTransportSessionKey(account.ID, req.Header, rawBody)
 	var shape *codexWSTurnShape
-	if sessionKey != "" {
+	missReason := "none"
+	if sessionKey == "" {
+		missReason = "no_key"
+	} else {
 		if computed, shapeOK := computeCodexWSTurnShape(payloadBody); shapeOK {
 			shape = computed
 		} else {
 			sessionKey = ""
+			missReason = "no_shape"
 		}
 	}
 
-	// Fast path: reuse this session's parked socket and send an incremental delta
-	// carrying previous_response_id when the prefix matches.
+	// Fast path: reuse this session's parked socket. Send an incremental delta
+	// carrying previous_response_id when the prefix matches, or send the full
+	// turn on the kept socket (saving a TLS+WS handshake) when it does not.
 	if sessionKey != "" && shape != nil {
-		if kept := t.takeKept(sessionKey); kept != nil {
-			if deltaMsg, matched := buildCodexWSDeltaMessage(kept, shape); matched && !t.isTooBigShunned(account.ID, len(deltaMsg)) {
-				resp, err := t.runTurn(req, account, kept, deltaMsg, shape, true, kept.lastResponseID)
+		kept, takeMiss := t.takeKept(sessionKey)
+		if kept == nil {
+			missReason = takeMiss
+		} else {
+			sendMsg := fullMsg
+			isDelta := false
+			if deltaMsg, deltaMiss := buildCodexWSDeltaMessage(kept, shape); deltaMiss == "" {
+				sendMsg = deltaMsg
+				isDelta = true
+				missReason = "none"
+			} else {
+				missReason = deltaMiss
+			}
+			if t.isTooBigShunned(account.ID, len(sendMsg)) {
+				kept.closeNormally()
+				if !isDelta {
+					return nil, false, nil
+				}
+			} else {
+				resp, err := t.runTurn(req, account, kept, sendMsg, shape, true, isDelta, missReason)
 				if err == nil {
 					return resp, true, nil
 				}
@@ -414,8 +550,7 @@ func (t *openAICodexWSTransport) roundTrip(
 					}
 					return nil, true, err
 				}
-			} else {
-				kept.closeNormally()
+				missReason = "retry_fresh"
 			}
 		}
 	}
@@ -432,7 +567,7 @@ func (t *openAICodexWSTransport) roundTrip(
 		return nil, true, dialErr
 	}
 
-	resp, err := t.runTurn(req, account, kept, fullMsg, shape, false, "")
+	resp, err := t.runTurn(req, account, kept, fullMsg, shape, false, false, missReason)
 	if err != nil {
 		if errors.Is(err, errCodexWSFallBackHTTP) || errors.Is(err, errCodexWSRetryFresh) {
 			return nil, false, nil
@@ -488,7 +623,8 @@ func (t *openAICodexWSTransport) runTurn(
 	msg []byte,
 	shape *codexWSTurnShape,
 	reused bool,
-	afterResponseID string,
+	isDelta bool,
+	missReason string,
 ) (*http.Response, error) {
 	failBeforeOutput := func(err error) error {
 		kept.abort()
@@ -569,14 +705,6 @@ func (t *openAICodexWSTransport) runTurn(
 			return nil, errCodexWSFallBackHTTP
 		}
 
-		if reused && afterResponseID != "" && kind == "response.created" {
-			if prev := gjson.GetBytes(frame, "response.previous_response_id"); prev.Exists() &&
-				strings.TrimSpace(prev.String()) != afterResponseID {
-				kept.closeNormally()
-				return nil, errCodexWSRetryFresh
-			}
-		}
-
 		body.observeFrame(kind, frame)
 		body.pending = append(body.pending, formatCodexWSSSEEvent(kind, frame)...)
 		if kind != "codex.rate_limits" && kind != "codex.response.metadata" {
@@ -585,10 +713,13 @@ func (t *openAICodexWSTransport) runTurn(
 	}
 
 	mode := "full"
-	if reused {
+	if isDelta {
 		mode = "delta"
 	}
-	logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s bytes=%d", account.ID, mode, len(msg))
+	if missReason == "" {
+		missReason = "none"
+	}
+	logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s bytes=%d", account.ID, mode, reused, missReason, len(msg))
 
 	return &http.Response{
 		Status:        "200 OK",
@@ -924,13 +1055,16 @@ func computeCodexWSTurnShape(body []byte) (*codexWSTurnShape, bool) {
 	}, true
 }
 
-func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) ([]byte, bool) {
-	if kept == nil || shape == nil || kept.lastResponseID == "" || kept.fieldsHash != shape.fieldsHash {
-		return nil, false
+func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) ([]byte, string) {
+	if kept == nil || shape == nil || kept.lastResponseID == "" {
+		return nil, "no_prev_id"
+	}
+	if kept.fieldsHash != shape.fieldsHash {
+		return nil, "fields"
 	}
 	suffixStart, matched := matchCodexWSDeltaPrefix(kept.inputHashes, kept.outputHashes, kept.outputSealed, shape.itemHashes)
 	if !matched || suffixStart >= len(shape.items) {
-		return nil, false
+		return nil, "prefix"
 	}
 	delta := make(map[string]any, len(shape.payloadMap)+2)
 	for k, v := range shape.payloadMap {
@@ -941,9 +1075,9 @@ func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) 
 	delta["input"] = shape.items[suffixStart:]
 	encoded, err := json.Marshal(delta)
 	if err != nil {
-		return nil, false
+		return nil, "marshal"
 	}
-	return encoded, true
+	return encoded, ""
 }
 
 func matchCodexWSDeltaPrefix(
@@ -1004,6 +1138,11 @@ func canonicalCodexWSItemHashFromAny(v any) (codexWSItemDigest, bool) {
 	}
 	delete(m, "id")
 	delete(m, "status")
+	delete(m, "internal_chat_message_metadata_passthrough")
+	if strings.TrimSpace(firstNonEmptyString(m["type"])) == "reasoning" {
+		// normalizeOpenAIResponsesReasoningContentReplay strips reasoning.content on replay.
+		delete(m, "content")
+	}
 	cleaned := stripCodexWSVolatileItemFields(m)
 	canonicalBytes, err := json.Marshal(cleaned)
 	if err != nil {
