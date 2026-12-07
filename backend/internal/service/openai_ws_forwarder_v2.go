@@ -323,7 +323,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if stateStore != nil && sessionHash != "" {
 			stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
 		}
-		if c != nil {
+		if c != nil && !reqStream {
 			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
 		}
 	}
@@ -376,6 +376,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		mappedModelBytes = []byte(mappedModel)
 	}
 	bufferedStreamEvents := make([][]byte, 0, 4)
+	bufferedStreamBytes := int64(0)
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
@@ -439,20 +440,31 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	var flusher http.Flusher
+	streamHeadersCommitted := false
 	if reqStream {
-		if s.responseHeaderFilter != nil {
-			responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{}, s.responseHeaderFilter)
-		}
-		c.Header("Content-Type", "text/event-stream")
-		c.Header("Cache-Control", "no-cache")
-		c.Header("Connection", "keep-alive")
-		c.Header("X-Accel-Buffering", "no")
 		f, ok := c.Writer.(http.Flusher)
 		if !ok {
 			lease.MarkBroken()
 			return nil, wrapOpenAIWSFallback("streaming_not_supported", errors.New("streaming not supported"))
 		}
 		flusher = f
+	}
+	commitStreamHeaders := func() {
+		if streamHeadersCommitted || !reqStream || c == nil {
+			return
+		}
+		streamHeadersCommitted = true
+		if s.responseHeaderFilter != nil {
+			responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{}, s.responseHeaderFilter)
+		}
+		if handshakeTurnState != "" {
+			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
+			s.noteOpenAICodexTurnStateProvenance(c, account)
+		}
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
 	}
 
 	flushBatchSize := s.openAIWSEventFlushBatchSize()
@@ -476,6 +488,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if clientDisconnected {
 			return
 		}
+		commitStreamHeaders()
 		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(message); ok {
 			message = stripped
 		}
@@ -502,6 +515,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			emitStreamMessage(buffered, false)
 		}
 		bufferedStreamEvents = bufferedStreamEvents[:0]
+		bufferedStreamBytes = 0
 		flushStreamWriter(true)
 		flushedBufferedEventCount += flushed
 		if debugEnabled {
@@ -616,6 +630,13 @@ readLoop:
 		if eventType == "" {
 			continue
 		}
+		if eventType == "responsesapi.websocket_timing" {
+			// Transport-only WS timing frame; do not leak into HTTP SSE responses.
+			continue
+		}
+		if eventType == "codex.rate_limits" && !account.IsShadow() {
+			s.updateCodexUsageSnapshotFromWSRateLimitsEvent(ctx, account.ID, message)
+		}
 		responseModelObserver.ObserveOpenAI(message, eventType)
 		eventCount++
 		if firstEventType == "" {
@@ -653,6 +674,7 @@ readLoop:
 			)
 		}
 
+		recordOpenAIEncryptedContentOwnersFromEvent(account, eventType, message)
 		if !clientDisconnected {
 			if needModelReplace && len(mappedModelBytes) > 0 && openAIWSEventMayContainModel(eventType) && bytes.Contains(message, mappedModelBytes) {
 				message = replaceOpenAIWSMessageModel(message, mappedModel, originalModel)
@@ -671,6 +693,32 @@ readLoop:
 
 		if eventType == "error" || eventType == "response.failed" {
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			if !clientDisconnected && !wroteDownstream && account.Platform == PlatformOpenAI && isOpenAIUpstreamCapacityShedEvent(message) {
+				errMsg := extractOpenAISSEErrorMessage(message)
+				if errMsg == "" {
+					errMsg = "Our servers are currently overloaded. Please try again later."
+				}
+				lease.MarkBroken()
+				return nil, s.newOpenAIStreamFailoverErrorWithModel(
+					c,
+					account,
+					true,
+					lease.HandshakeHeader("x-request-id"),
+					message,
+					errMsg,
+					mappedModel,
+					lease.HandshakeHeaders(),
+				)
+			}
+			if eventType == "response.failed" && !clientDisconnected && !wroteDownstream && account.Platform == PlatformOpenAI {
+				if hit, _, _ := detectOpenAICyberPolicy(message); !hit {
+					errMsg := extractOpenAISSEErrorMessage(message)
+					if openAIStreamFailureStatus(message, errMsg) == http.StatusTooManyRequests {
+						lease.MarkBroken()
+						return nil, s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), message, errMsg)
+					}
+				}
+			}
 		}
 
 		if eventType == "error" {
@@ -743,13 +791,18 @@ readLoop:
 		}
 
 		if reqStream {
-			// 在首个 token 前先缓冲事件（如 response.created），
-			// 以便上游早期断连时仍可安全回退到 HTTP，不给下游发送半截流。
-			shouldBuffer := firstTokenMs == nil && !isTokenEvent && !isTerminalEvent
+			// Hold pre-content metadata frames (response.created, response.in_progress,
+			// codex.rate_limits, empty parts) until semantic output or terminal arrives so
+			// early overloads / disconnects can fail over or fall back to HTTP cleanly.
+			shouldBuffer := !wroteDownstream &&
+				!openAIStreamDataStartsClientOutput(string(message), eventType) &&
+				!isTerminalEvent &&
+				bufferedStreamBytes+int64(len(message)) <= openAIFirstOutputStageMaxBytes
 			if shouldBuffer {
 				buffered := make([]byte, len(message))
 				copy(buffered, message)
 				bufferedStreamEvents = append(bufferedStreamEvents, buffered)
+				bufferedStreamBytes += int64(len(buffered))
 				bufferedEventCount++
 				if debugEnabled && shouldLogOpenAIWSBufferedEvent(bufferedEventCount) {
 					logOpenAIWSModeDebug(

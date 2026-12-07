@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -1185,6 +1186,87 @@ func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.C
 		return
 	}
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
+		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
+	}
+}
+
+// parseOpenAICodexUsageSnapshotFromRateLimitsEvent extracts a Codex 5h/7d usage
+// snapshot from a WebSocket codex.rate_limits event frame. Non-codex metered
+// limits (e.g. spark/pro dedicated buckets) are ignored so they do not pollute
+// the global codex 5h/7d snapshot.
+func parseOpenAICodexUsageSnapshotFromRateLimitsEvent(message []byte) *OpenAICodexUsageSnapshot {
+	if len(message) == 0 {
+		return nil
+	}
+	parsed := gjson.ParseBytes(message)
+	if parsed.Get("type").String() != "codex.rate_limits" {
+		return nil
+	}
+	limitName := strings.TrimSpace(parsed.Get("metered_limit_name").String())
+	if limitName == "" {
+		limitName = strings.TrimSpace(parsed.Get("limit_name").String())
+	}
+	if limitName != "" && !strings.EqualFold(limitName, "codex") {
+		return nil
+	}
+	rl := parsed.Get("rate_limits")
+	if !rl.IsObject() {
+		return nil
+	}
+
+	now := time.Now()
+	snapshot := &OpenAICodexUsageSnapshot{}
+	hasData := false
+
+	parseWindow := func(w gjson.Result) (used *float64, resetAfter *int, windowMin *int) {
+		if !w.IsObject() {
+			return nil, nil, nil
+		}
+		if r := w.Get("used_percent"); r.Exists() && r.Type == gjson.Number {
+			v := r.Float()
+			used = &v
+		}
+		if r := w.Get("window_minutes"); r.Exists() && r.Type == gjson.Number {
+			v := int(r.Int())
+			windowMin = &v
+		}
+		if r := w.Get("reset_after_seconds"); r.Exists() && r.Type == gjson.Number {
+			v := int(r.Int())
+			resetAfter = &v
+		} else if r := w.Get("reset_at"); r.Exists() && r.Type == gjson.Number {
+			delta := int(r.Int() - now.Unix())
+			if delta < 0 {
+				delta = 0
+			}
+			resetAfter = &delta
+		}
+		return used, resetAfter, windowMin
+	}
+
+	if u, ra, wm := parseWindow(rl.Get("primary")); u != nil || ra != nil || wm != nil {
+		snapshot.PrimaryUsedPercent = u
+		snapshot.PrimaryResetAfterSeconds = ra
+		snapshot.PrimaryWindowMinutes = wm
+		hasData = true
+	}
+	if u, ra, wm := parseWindow(rl.Get("secondary")); u != nil || ra != nil || wm != nil {
+		snapshot.SecondaryUsedPercent = u
+		snapshot.SecondaryResetAfterSeconds = ra
+		snapshot.SecondaryWindowMinutes = wm
+		hasData = true
+	}
+	if !hasData {
+		return nil
+	}
+	snapshot.UpdatedAt = now.Format(time.RFC3339)
+	return snapshot
+}
+
+func (s *OpenAIGatewayService) updateCodexUsageSnapshotFromWSRateLimitsEvent(ctx context.Context, accountID int64, message []byte) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	if snapshot := parseOpenAICodexUsageSnapshotFromRateLimitsEvent(message); snapshot != nil {
 		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
 	}
 }

@@ -484,6 +484,48 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
+	if (legacyCompact || nativeV2) && h.gatewayService != nil {
+		compactCacheKey := strings.TrimSpace(gjson.GetBytes(sessionHashBody, "prompt_cache_key").String())
+		if compactCacheKey != "" {
+			compactGroupID := int64(0)
+			if apiKey != nil && apiKey.GroupID != nil {
+				compactGroupID = *apiKey.GroupID
+			}
+			if held, reason := h.gatewayService.CheckOpenAICompactGuard(compactGroupID, compactCacheKey, reqModel); held {
+				msg := "Compaction paused for this conversation after repeated failures; please try again later."
+				if reason != "" {
+					msg += " Last error: " + reason
+				}
+				reqLog.Warn("openai.compact_guard_short_circuit",
+					zap.String("model", reqModel),
+					zap.String("reason", reason),
+				)
+				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", msg)
+				return
+			}
+			defer func() {
+				if c == nil || c.Writer == nil || !c.Writer.Written() || (c.Request != nil && c.Request.Context().Err() != nil) {
+					return
+				}
+				status := c.Writer.Status()
+				streamErr, hasStreamErr := service.GetOpsStreamError(c)
+				if status >= 200 && status < 300 && !hasStreamErr {
+					h.gatewayService.RecordOpenAICompactSuccess(compactGroupID, compactCacheKey, reqModel)
+					return
+				}
+				var failErr error
+				if hasStreamErr {
+					if streamErr.IntendedStatus > 0 {
+						status = streamErr.IntendedStatus
+					}
+					if strings.TrimSpace(streamErr.Message) != "" {
+						failErr = errors.New(streamErr.Message)
+					}
+				}
+				h.gatewayService.RecordOpenAICompactFailure(compactGroupID, compactCacheKey, reqModel, status, failErr)
+			}()
+		}
+	}
 	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
 		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
 		return
@@ -3780,7 +3822,9 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		if status <= 0 {
 			status = http.StatusServiceUnavailable
 		}
-		h.handleStreamingAwareError(c, status, "server_error", failoverErr.ClientMessage, streamStarted)
+		// Server-side failover across the pool is already exhausted; preserve
+		// server_is_overloaded so Codex does not trigger 5x client-side reconnect storms.
+		h.handleStreamingAwareErrorWithCode(c, status, "service_unavailable_error", "server_is_overloaded", failoverErr.ClientMessage, streamStarted, true)
 		return
 	}
 	statusCode := failoverErr.StatusCode
@@ -4223,7 +4267,34 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
 			errorCode = reason
 		}
-		if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
+		if failoverErr.IsOpenAICapacityShed() {
+			intendedStatus = http.StatusServiceUnavailable
+			errorType = "service_unavailable_error"
+			errorCode = "server_is_overloaded"
+			if msg := strings.TrimSpace(failoverErr.ClientMessage); msg != "" {
+				message = msg
+			} else {
+				message = "Our servers are currently overloaded. Please try again later."
+			}
+			closeStatus = coderws.StatusTryAgainLater
+			// Deliver an explicit server_is_overloaded frame before closing so
+			// Codex stops instead of running 5x blind reconnect loops.
+			if conn != nil {
+				if frame, err := json.Marshal(map[string]any{
+					"type":   "error",
+					"status": intendedStatus,
+					"error": map[string]any{
+						"type":    errorType,
+						"code":    errorCode,
+						"message": message,
+					},
+				}); err == nil {
+					writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = conn.Write(writeCtx, coderws.MessageText, frame)
+					cancel()
+				}
+			}
+		} else if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
 			intendedStatus = http.StatusServiceUnavailable
 			errorType = "api_error"
 			message = service.GrokCredentialUnavailableClientMessage

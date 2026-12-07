@@ -1,0 +1,920 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestProxyResponsesWebSocketFromClient_PreOutputCapacityShedFailsOverTurn1AndTurn2(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("turn1_staged_lead_then_overloaded_returns_failover_with_zero_client_frames", func(t *testing.T) {
+		cfg := newOpenAIWSV2TestConfig()
+		cfg.Security.URLAllowlist.Enabled = false
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+		cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+
+		captureConn := &openAIWSCaptureConn{events: [][]byte{
+			[]byte(`{"type":"response.created","response":{"id":"resp_t1","status":"in_progress"}}`),
+			[]byte(`{"type":"response.in_progress","response":{"id":"resp_t1","status":"in_progress"}}`),
+			[]byte(`{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`),
+		}}
+		pool := newOpenAIWSConnPool(cfg)
+		pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: captureConn})
+		defer pool.Close()
+
+		account := &Account{
+			ID:          6101,
+			Name:        "ctx-pool-t1",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 2,
+			Credentials: map[string]any{"access_token": "tok-1"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+		}
+		repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+		svc := &OpenAIGatewayService{
+			accountRepo:      repo,
+			rateLimitService: &RateLimitService{accountRepo: repo},
+			httpUpstream:     &httpUpstreamRecorder{},
+			cache:            &stubGatewayCache{},
+			cfg:              cfg,
+			openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+			toolCorrector:    NewCodexToolCorrector(),
+			openaiWSPool:     pool,
+		}
+
+		errCh := make(chan error, 1)
+		opsErrCh := make(chan bool, 1)
+		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+
+			readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			_, firstMsg, readErr := conn.Read(readCtx)
+			cancel()
+			if readErr != nil {
+				errCh <- readErr
+				return
+			}
+			rec := httptest.NewRecorder()
+			ginCtx, _ := gin.CreateTestContext(rec)
+			ginCtx.Request = r.Clone(r.Context())
+			proxyErr := svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "tok-1", firstMsg, nil)
+			_, hasOpsStreamErr := GetOpsStreamError(ginCtx)
+			opsErrCh <- hasOpsStreamErr
+			errCh <- proxyErr
+		}))
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+		cancelDial()
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+
+		writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+		err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"hello"}]}`))
+		cancelWrite()
+		require.NoError(t, err)
+
+		proxyErr := <-errCh
+		hasOpsStreamErr := <-opsErrCh
+		require.False(t, hasOpsStreamErr, "pre-output capacity shed failover must not mark a client-visible ops stream failure")
+
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, proxyErr, &failoverErr)
+		require.True(t, failoverErr.RequestScopedTransient)
+		require.False(t, failoverErr.RetryableOnSameAccount)
+
+		// Client should see zero frames (server closed connection cleanly on exit without writing lead/error frames).
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_, msg, readErr := clientConn.Read(readCtx)
+		cancelRead()
+		require.Error(t, readErr, "expected no frame delivered to client, got %s", string(msg))
+	})
+
+	t.Run("turn2_overloaded_returns_current_turn_retry_payload_with_full_history", func(t *testing.T) {
+		cfg := newOpenAIWSV2TestConfig()
+		cfg.Security.URLAllowlist.Enabled = false
+		cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+		cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+
+		captureConn := &openAIWSCaptureConn{events: [][]byte{
+			// Turn 1 events
+			[]byte(`{"type":"response.created","response":{"id":"resp_turn1","status":"in_progress"}}`),
+			[]byte(`{"type":"response.output_text.delta","delta":"turn1 answer"}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"turn1 answer"}]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_turn1","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"turn1 answer"}]}],"usage":{"input_tokens":10,"output_tokens":5}}}`),
+			// Turn 2 events: lead frames followed by server_is_overloaded
+			[]byte(`{"type":"response.created","response":{"id":"resp_turn2","status":"in_progress"}}`),
+			[]byte(`{"type":"response.in_progress","response":{"id":"resp_turn2","status":"in_progress"}}`),
+			[]byte(`{"type":"response.failed","response":{"id":"resp_turn2","status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`),
+		}}
+		pool := newOpenAIWSConnPool(cfg)
+		pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: captureConn})
+		defer pool.Close()
+
+		account := &Account{
+			ID:          6102,
+			Name:        "ctx-pool-t2",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 2,
+			Credentials: map[string]any{"access_token": "tok-2"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+		}
+		repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+		svc := &OpenAIGatewayService{
+			accountRepo:      repo,
+			rateLimitService: &RateLimitService{accountRepo: repo},
+			httpUpstream:     &httpUpstreamRecorder{},
+			cache:            &stubGatewayCache{},
+			cfg:              cfg,
+			openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+			toolCorrector:    NewCodexToolCorrector(),
+			openaiWSPool:     pool,
+		}
+
+		errCh := make(chan error, 1)
+		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := coderws.Accept(w, r, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+
+			readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			_, firstMsg, readErr := conn.Read(readCtx)
+			cancel()
+			if readErr != nil {
+				errCh <- readErr
+				return
+			}
+			rec := httptest.NewRecorder()
+			ginCtx, _ := gin.CreateTestContext(rec)
+			ginCtx.Request = r.Clone(r.Context())
+			errCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "tok-2", firstMsg, nil)
+		}))
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+		cancelDial()
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+
+		// Send Turn 1
+		writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+		err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"first question"}]}`))
+		cancelWrite()
+		require.NoError(t, err)
+
+		// Read all 4 Turn 1 events until response.completed
+		for {
+			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+			_, frame, readErr := clientConn.Read(readCtx)
+			cancelRead()
+			require.NoError(t, readErr)
+			if gjson.GetBytes(frame, "type").String() == "response.completed" {
+				break
+			}
+		}
+
+		// Send Turn 2 delta referencing resp_turn1
+		writeCtx2, cancelWrite2 := context.WithTimeout(context.Background(), 3*time.Second)
+		err = clientConn.Write(writeCtx2, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_turn1","input":[{"type":"message","role":"user","content":"follow up"}]}`))
+		cancelWrite2()
+		require.NoError(t, err)
+
+		proxyErr := <-errCh
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, proxyErr, &failoverErr)
+		require.True(t, failoverErr.RequestScopedTransient)
+
+		retryPayload, isCurrentTurn := OpenAIWSCurrentTurnRetryPayload(proxyErr)
+		require.True(t, isCurrentTurn)
+		require.NotEmpty(t, retryPayload, "turn 2 overload failover must provide complete retry payload for cross-account migration")
+		require.False(t, gjson.GetBytes(retryPayload, "previous_response_id").Exists(), "retry payload must strip previous_response_id")
+		inputItems := gjson.GetBytes(retryPayload, "input").Array()
+		require.Len(t, inputItems, 3, "reconstructed input must contain turn1 user + turn1 assistant + turn2 user: %s", string(retryPayload))
+		require.Contains(t, string(retryPayload), "first question")
+		require.Contains(t, string(retryPayload), "turn1 answer")
+		require.Contains(t, string(retryPayload), "follow up")
+	})
+}
+
+func TestCodexCookieStore_PerAccountIsolationAndAllowlist(t *testing.T) {
+	store := newCodexCookieStore()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	store.nowFunc = func() time.Time { return now }
+
+	acct1 := &Account{ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	acct2 := &Account{ID: 102, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	apiKeyAcct := &Account{ID: 103, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+
+	codexHTTPURL, _ := url.Parse(chatgptCodexURL)
+	codexWSURL, _ := url.Parse("wss://chatgpt.com/backend-api/codex/responses")
+	otherHostURL, _ := url.Parse("https://api.openai.com/v1/responses")
+
+	respHeaders := http.Header{
+		"Set-Cookie": {
+			"__oailb=lb-acct1; Path=/; HttpOnly",
+			"__cflb=cf-acct1; Path=/",
+			"cf_chl_rc_m=ok; Path=/",
+			"unrelated_secret=dropme; Path=/",
+		},
+	}
+	store.recordHeaders(acct1, codexHTTPURL, respHeaders)
+	// Non-ChatGPT host and non-OAuth accounts must be ignored.
+	store.recordHeaders(acct1, otherHostURL, http.Header{"Set-Cookie": {"__oailb=wronghost; Path=/"}})
+	store.recordHeaders(apiKeyAcct, codexHTTPURL, http.Header{"Set-Cookie": {"__oailb=apikey; Path=/"}})
+
+	// Account 1 receives only allowlisted cookies on both HTTP and WS handshakes.
+	h1 := http.Header{"Cookie": {"existing=keep"}}
+	store.injectHeaders(acct1, codexWSURL, h1)
+	got1 := h1.Get("Cookie")
+	require.Contains(t, got1, "existing=keep")
+	require.Contains(t, got1, "__oailb=lb-acct1")
+	require.Contains(t, got1, "__cflb=cf-acct1")
+	require.Contains(t, got1, "cf_chl_rc_m=ok")
+	require.NotContains(t, got1, "unrelated_secret")
+	require.NotContains(t, got1, "wronghost")
+
+	// Account 2 must never receive Account 1's cookies.
+	h2 := http.Header{}
+	store.injectHeaders(acct2, codexHTTPURL, h2)
+	require.Empty(t, h2.Get("Cookie"))
+
+	// Non-ChatGPT host receives no cookies.
+	hOther := http.Header{}
+	store.injectHeaders(acct1, otherHostURL, hOther)
+	require.Empty(t, hOther.Get("Cookie"))
+}
+
+func TestEncryptedContentSealAttribution_PreservesOwnSealsPerAccount(t *testing.T) {
+	acctA := &Account{ID: 7001, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	acctB := &Account{ID: 7002, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	recordOpenAIEncryptedContentOwnersFromEvent(acctA, "response.output_item.done",
+		[]byte(`{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"seal-owned-by-A"}}`))
+	recordOpenAIEncryptedContentOwnersFromEvent(acctB, "response.completed",
+		[]byte(`{"type":"response.completed","response":{"id":"r_b","output":[{"type":"reasoning","encrypted_content":"seal-owned-by-B"}]}}`))
+
+	payload := []byte(`{"model":"gpt-5.4","input":[{"type":"reasoning","encrypted_content":"seal-owned-by-A","summary":[]},{"type":"reasoning","encrypted_content":"seal-owned-by-B","summary":[]},{"type":"message","role":"user","content":"hi"}]}`)
+
+	foreignForA, foreignListForA, hasOwnForA := partitionForeignEncryptedContentDigests(payload, acctA.ID)
+	require.True(t, hasOwnForA)
+	require.Len(t, foreignListForA, 1)
+	require.Contains(t, foreignForA, openAIEncryptedContentDigest("seal-owned-by-B"))
+	require.NotContains(t, foreignForA, openAIEncryptedContentDigest("seal-owned-by-A"))
+
+	stripped, strippedCount, err := stripOpenAIInvalidEncryptedContentRaw(payload, foreignForA)
+	require.NoError(t, err)
+	require.Equal(t, 1, strippedCount)
+	require.Contains(t, string(stripped), "seal-owned-by-A")
+	require.NotContains(t, string(stripped), "seal-owned-by-B")
+
+	// Account-scoped invalid lineage: marking foreign digest invalid on A must not strip it on B.
+	svc := &OpenAIGatewayService{cfg: newOpenAIWSV2TestConfig()}
+	svc.markOpenAIWSInvalidEncryptedContentLineageForAccount(1, "sess-own-seal", acctA.ID, foreignListForA)
+
+	invalidA := svc.sessionInvalidEncryptedContentDigestsForAccount(1, "sess-own-seal", acctA.ID)
+	require.Contains(t, invalidA, openAIEncryptedContentDigest("seal-owned-by-B"))
+	invalidB := svc.sessionInvalidEncryptedContentDigestsForAccount(1, "sess-own-seal", acctB.ID)
+	require.Empty(t, invalidB)
+}
+
+func TestCodexWSTransport_DeltaMatchingAndShuns(t *testing.T) {
+	tr := newOpenAICodexWSTransport(time.Second, time.Second, time.Second)
+	defer tr.Close()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	tr.nowFunc = func() time.Time { return now }
+
+	turn1Raw := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"be concise","input":[{"type":"message","role":"user","content":"turn 1"}]}`)
+	shape1, ok := computeCodexWSTurnShape(turn1Raw)
+	require.True(t, ok)
+
+	out1, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"rs_1","type":"reasoning","status":"completed","encrypted_content":"enc1","summary":[]}`))
+	require.True(t, ok)
+	out2, ok := canonicalCodexWSItemHashFromRaw([]byte(`{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 1","annotations":[],"logprobs":[]}]}`))
+	require.True(t, ok)
+
+	kept := &keptCodexWSSocket{
+		lastResponseID: "resp_1",
+		fieldsHash:     shape1.fieldsHash,
+		inputHashes:    shape1.itemHashes,
+		outputHashes:   []codexWSItemDigest{out1, out2},
+		outputSealed:   []bool{true, false},
+	}
+
+	// Turn 2 echoes input + normalized assistant message (without id/status/annotations and omitting reasoning) + new user turn.
+	turn2Raw := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"be concise","input":[{"type":"message","role":"user","content":"turn 1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer 1"}]},{"type":"message","role":"user","content":"turn 2"}]}`)
+	shape2, ok := computeCodexWSTurnShape(turn2Raw)
+	require.True(t, ok)
+
+	deltaMsg, matched := buildCodexWSDeltaMessage(kept, shape2)
+	require.True(t, matched)
+	require.Equal(t, "response.create", gjson.GetBytes(deltaMsg, "type").String())
+	require.Equal(t, "resp_1", gjson.GetBytes(deltaMsg, "previous_response_id").String())
+	require.Len(t, gjson.GetBytes(deltaMsg, "input").Array(), 1)
+	require.Equal(t, "turn 2", gjson.GetBytes(deltaMsg, "input.0.content").String())
+
+	// 1009 too-big shun skips payloads >= recorded size for 10m, allows smaller payloads.
+	tr.noteTooBig(11, 2*1024*1024)
+	require.True(t, tr.isTooBigShunned(11, 3*1024*1024))
+	require.False(t, tr.isTooBigShunned(11, 512*1024))
+	now = now.Add(openAICodexWSTooBigShunTTL + time.Second)
+	require.False(t, tr.isTooBigShunned(11, 3*1024*1024))
+
+	// Dial refusal shun skips WS for 30s and expires cleanly.
+	tr.noteDialRefused(11)
+	require.True(t, tr.isDialShunned(11))
+	now = now.Add(openAICodexWSDialShunTTL + time.Second)
+	require.False(t, tr.isDialShunned(11))
+}
+
+func TestCodexWSTransport_FallsBackToHTTPOn1009MessageTooBig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	// Upstream WS closes with 1009 StatusMessageTooBig on first read.
+	var dialCount atomic.Int32
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			dialCount.Add(1)
+			return &openAIWSTooBigReadConn{}
+		},
+	}
+	defer wsTransport.Close()
+
+	httpCalls := 0
+	httpUpstream := &customHTTPUpstreamStub{
+		doFunc: func(req *http.Request) (*http.Response, error) {
+			httpCalls++
+			// Confirm HTTP fallback received the full intact request body.
+			bodyBytes, readErr := io.ReadAll(req.Body)
+			require.NoError(t, readErr)
+			require.NotEmpty(t, bodyBytes)
+			sse := strings.Join([]string{
+				"event: response.created",
+				`data: {"type":"response.created","response":{"id":"resp_http_fallback","status":"in_progress"}}`,
+				"",
+				"event: response.output_text.delta",
+				`data: {"type":"response.output_text.delta","delta":"from http fallback"}`,
+				"",
+				"event: response.completed",
+				`data: {"type":"response.completed","response":{"id":"resp_http_fallback","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3}}}`,
+				"",
+				"",
+			}, "\n")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		},
+	}
+
+	account := &Account{
+		ID:          6201,
+		Name:        "oauth-auto-upgrade",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     httpUpstream,
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+
+	reqBody := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"test","input":[{"type":"message","role":"user","content":"hello"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+
+	result, err := svc.Forward(context.Background(), c, account, reqBody)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, int32(1), dialCount.Load(), "1009 must fall back to HTTP after 1 WS attempt with zero WS retries")
+	require.Equal(t, 1, httpCalls, "1009 on WS must seamlessly fall back to HTTP")
+	require.Contains(t, rec.Body.String(), "from http fallback")
+
+	// Second request of same/larger size must skip WS via 1009 shun and go straight to HTTP.
+	rec2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(rec2)
+	SetOpenAIClientTransport(c2, OpenAIClientTransportHTTP)
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+	c2.Request.Header.Set("Content-Type", "application/json")
+	c2.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+	_, err = svc.Forward(context.Background(), c2, account, reqBody)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), dialCount.Load(), "shunned size must skip WS dial completely")
+	require.Equal(t, 2, httpCalls)
+}
+
+func TestCodexWSTransport_DropsTimingFoldsDeltaAndRetriesFreshOnError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	wsConn1 := &openAIWSCaptureConn{
+		events: [][]byte{
+			// Turn 1: includes WS-only timing frame (must drop) + codex.rate_limits (must mirror to x-codex-* headers)
+			[]byte(`{"type":"responsesapi.websocket_timing","timing":{"ms":4}}`),
+			[]byte(`{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"primary":{"used_percent":22,"window_minutes":300,"reset_after_seconds":600}}}`),
+			[]byte(`{"type":"response.created","response":{"id":"resp_turn1","status":"in_progress","previous_response_id":null}}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 1","annotations":[]}]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_turn1","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 1","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":3}}}`),
+			// Turn 2 (delta on same kept socket)
+			[]byte(`{"type":"response.created","response":{"id":"resp_turn2","status":"in_progress","previous_response_id":"resp_turn1"}}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"msg_2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 2","annotations":[]}]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_turn2","status":"completed","output":[{"id":"msg_2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer 2","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":3}}}`),
+			// Turn 3 (kept socket fails with previous_response_not_found -> must retry full on wsConn2)
+			[]byte(`{"type":"error","error":{"code":"previous_response_not_found","message":"expired"}}`),
+		},
+	}
+	wsConn2 := &openAIWSCaptureConn{
+		events: [][]byte{
+			[]byte(`{"type":"response.created","response":{"id":"resp_turn3","status":"in_progress","previous_response_id":null}}`),
+			[]byte(`{"type":"response.output_text.delta","delta":"answer 3 fresh"}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_turn3","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":4}}}`),
+		},
+	}
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSQueueDialer{conns: []openAIWSClientConn{wsConn1, wsConn2}}
+	defer wsTransport.Close()
+
+	account := &Account{
+		ID:          6202,
+		Name:        "oauth-auto-upgrade-delta",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     &httpUpstreamRecorder{},
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+
+	runTurn := func(body string) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+		c.Request.Header.Set("session_id", "http-delta-session-1")
+		res, err := svc.Forward(context.Background(), c, account, []byte(body))
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return rec.Body.String()
+	}
+
+	sse1 := runTurn(`{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-http-delta-1","input":[{"type":"message","role":"user","content":"q1"}]}`)
+	require.NotContains(t, sse1, "responsesapi.websocket_timing", "WS-only timing frame must not leak into HTTP SSE")
+	require.Contains(t, sse1, "resp_turn1")
+
+	sse2 := runTurn(`{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-http-delta-1","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer 1"}]},{"type":"message","role":"user","content":"q2"}]}`)
+	require.Contains(t, sse2, "answer 2")
+
+	sse3 := runTurn(`{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-http-delta-1","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer 1"}]},{"type":"message","role":"user","content":"q2"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer 2"}]},{"type":"message","role":"user","content":"q3"}]}`)
+	require.Contains(t, sse3, "answer 3 fresh")
+
+	wsConn1.mu.Lock()
+	require.Len(t, wsConn1.writes, 3)
+	turn2Wire := requestToJSONString(wsConn1.writes[1])
+	wsConn1.mu.Unlock()
+	require.Equal(t, "resp_turn1", gjson.Get(turn2Wire, "previous_response_id").String(), "Turn 2 must fold into delta with previous_response_id")
+	require.Len(t, gjson.Get(turn2Wire, "input").Array(), 1)
+	require.Equal(t, "q2", gjson.Get(turn2Wire, "input.0.content").String())
+
+	wsConn2.mu.Lock()
+	require.Len(t, wsConn2.writes, 1, "Turn 3 must transparently retry full payload on a fresh socket")
+	turn3Fresh := requestToJSONString(wsConn2.writes[0])
+	wsConn2.mu.Unlock()
+	require.Empty(t, gjson.Get(turn3Fresh, "previous_response_id").String())
+	require.Len(t, gjson.Get(turn3Fresh, "input").Array(), 5)
+}
+
+func TestCodexWSTransport_PreOutputOverloadErrorTriggersAccountFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	wsConn := &openAIWSCaptureConn{
+		events: [][]byte{
+			[]byte(`{"type":"error","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+		},
+	}
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSQueueDialer{conns: []openAIWSClientConn{wsConn}}
+	defer wsTransport.Close()
+
+	httpCalls := 0
+	httpUpstream := &customHTTPUpstreamStub{
+		doFunc: func(req *http.Request) (*http.Response, error) {
+			httpCalls++
+			return nil, errors.New("should not retry HTTP on same overloaded account")
+		},
+	}
+	account := &Account{
+		ID:          6203,
+		Name:        "oauth-ws-overload",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     httpUpstream,
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+
+	reqBody := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"test","input":[{"type":"message","role":"user","content":"hi"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.173.0")
+
+	_, err := svc.Forward(context.Background(), c, account, reqBody)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr, "pre-output server_is_overloaded on WS transport must return UpstreamFailoverError")
+	require.Equal(t, http.StatusServiceUnavailable, failoverErr.StatusCode)
+	require.Equal(t, 0, httpCalls, "overloaded account must fail over to another account instead of retrying HTTP on the same account")
+}
+
+type openAIWSTooBigReadConn struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (c *openAIWSTooBigReadConn) WriteJSON(context.Context, any) error { return nil }
+func (c *openAIWSTooBigReadConn) ReadMessage(context.Context) ([]byte, error) {
+	return nil, coderws.CloseError{Code: coderws.StatusMessageTooBig, Reason: "message too big"}
+}
+func (c *openAIWSTooBigReadConn) Ping(context.Context) error { return nil }
+func (c *openAIWSTooBigReadConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return nil
+}
+
+type openAIWSTooBigDialer struct {
+	conn     openAIWSClientConn
+	dialFunc func() openAIWSClientConn
+}
+
+func (d *openAIWSTooBigDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+	if d.dialFunc != nil {
+		return d.dialFunc(), http.StatusSwitchingProtocols, http.Header{}, nil
+	}
+	return d.conn, http.StatusSwitchingProtocols, http.Header{}, nil
+}
+
+type customHTTPUpstreamStub struct {
+	doFunc func(req *http.Request) (*http.Response, error)
+}
+
+func (s *customHTTPUpstreamStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return s.doFunc(req)
+}
+
+func (s *customHTTPUpstreamStub) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return s.doFunc(req)
+}
+
+func TestOpenAIWSConn_ActiveReadLivenessPingWatchdog(t *testing.T) {
+	origQuiet, origPong := openAIWSActiveReadQuietInterval, openAIWSActiveReadPongTimeout
+	openAIWSActiveReadQuietInterval = 25 * time.Millisecond
+	openAIWSActiveReadPongTimeout = 40 * time.Millisecond
+	t.Cleanup(func() {
+		openAIWSActiveReadQuietInterval = origQuiet
+		openAIWSActiveReadPongTimeout = origPong
+	})
+
+	t.Run("alive_thinking_conn_answers_ping_then_delivers_frame", func(t *testing.T) {
+		var pings atomic.Int32
+		frameCh := make(chan []byte, 1)
+		ws := &activePingTestWSConn{
+			pingFunc: func(ctx context.Context) error {
+				if pings.Add(1) == 2 {
+					frameCh <- []byte(`{"type":"response.output_text.delta","delta":"ok"}`)
+				}
+				return nil
+			},
+		}
+		conn := &openAIWSConn{
+			id:                "test-alive",
+			ws:                ws,
+			closedCh:          make(chan struct{}),
+			readerLoopResults: frameCh,
+		}
+		msg, err := conn.readMessageWithContextTimeout(context.Background(), 2*time.Second)
+		require.NoError(t, err)
+		require.Contains(t, string(msg), `"delta":"ok"`)
+		require.GreaterOrEqual(t, pings.Load(), int32(2))
+	})
+
+	t.Run("dead_conn_fails_active_ping_and_aborts_promptly", func(t *testing.T) {
+		ws := &activePingTestWSConn{
+			pingFunc: func(ctx context.Context) error {
+				return errors.New("pong timeout")
+			},
+		}
+		connCtx, connCancel := context.WithCancel(context.Background())
+		defer connCancel()
+		conn := &openAIWSConn{
+			id:                "test-dead",
+			ws:                ws,
+			closedCh:          make(chan struct{}),
+			connCtx:           connCtx,
+			connCancel:        connCancel,
+			readerLoopResults: make(chan []byte),
+		}
+		_, err := conn.readMessageWithContextTimeout(context.Background(), 5*time.Second)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "active keepalive ping failed")
+		require.True(t, ws.closed.Load(), "dead connection must be aborted immediately")
+	})
+
+	t.Run("frame_arriving_mid_ping_never_cancels_ping_ctx_or_aborts_conn", func(t *testing.T) {
+		pingStarted := make(chan struct{})
+		releasePing := make(chan struct{})
+		pingCtxErr := make(chan error, 1)
+		frameCh := make(chan []byte, 1)
+		ws := &activePingTestWSConn{
+			pingFunc: func(ctx context.Context) error {
+				close(pingStarted)
+				<-releasePing
+				pingCtxErr <- ctx.Err()
+				return nil
+			},
+		}
+		connCtx, connCancel := context.WithCancel(context.Background())
+		defer connCancel()
+		conn := &openAIWSConn{
+			id:                "test-concurrent-frame",
+			ws:                ws,
+			closedCh:          make(chan struct{}),
+			connCtx:           connCtx,
+			connCancel:        connCancel,
+			readerLoopResults: frameCh,
+		}
+		go func() {
+			<-pingStarted
+			conn.framesReceived.Add(1)
+			frameCh <- []byte(`{"type":"response.output_text.delta","delta":"arrived-mid-ping"}`)
+		}()
+		msg, err := conn.readMessageWithContextTimeout(context.Background(), 2*time.Second)
+		require.NoError(t, err)
+		require.Contains(t, string(msg), "arrived-mid-ping")
+		close(releasePing)
+		require.NoError(t, <-pingCtxErr, "receiving a data frame must not cancel in-flight Ping context")
+		require.False(t, ws.closed.Load(), "healthy connection must remain open after concurrent frame+ping")
+	})
+}
+
+func TestParseOpenAICodexUsageSnapshotFromRateLimitsEvent(t *testing.T) {
+	codexEvent := []byte(`{"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"primary":{"used_percent":37.5,"window_minutes":300,"reset_after_seconds":1200},"secondary":{"used_percent":14.0,"window_minutes":10080,"reset_after_seconds":86400}}}`)
+	snap := parseOpenAICodexUsageSnapshotFromRateLimitsEvent(codexEvent)
+	require.NotNil(t, snap)
+	norm := snap.Normalize()
+	require.NotNil(t, norm)
+	require.NotNil(t, norm.Used5hPercent)
+	require.InDelta(t, 37.5, *norm.Used5hPercent, 0.001)
+	require.NotNil(t, norm.Used7dPercent)
+	require.InDelta(t, 14.0, *norm.Used7dPercent, 0.001)
+
+	// Non-codex metered buckets (e.g. spark/pro) must be ignored.
+	otherEvent := []byte(`{"type":"codex.rate_limits","metered_limit_name":"codex_other","rate_limits":{"primary":{"used_percent":99,"window_minutes":300}}}`)
+	require.Nil(t, parseOpenAICodexUsageSnapshotFromRateLimitsEvent(otherEvent))
+}
+
+func TestOpenAIWSIngress_OAuthInvalidEncryptedContentAutoStripsAndRetries(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+
+	conn1 := &openAIWSCaptureConn{
+		events: [][]byte{
+			[]byte(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}`),
+		},
+	}
+	conn2 := &openAIWSCaptureConn{
+		events: [][]byte{
+			[]byte(`{"type":"response.created","response":{"id":"resp_recovered","status":"in_progress"}}`),
+			[]byte(`{"type":"response.output_text.delta","delta":"recovered without error"}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_recovered","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3}}}`),
+		},
+	}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(&openAIWSQueueDialer{conns: []openAIWSClientConn{conn1, conn2}})
+	defer pool.Close()
+
+	account := &Account{
+		ID:          6401,
+		Name:        "oauth-ingress-invalid-enc",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		httpUpstream:     &httpUpstreamRecorder{},
+		cache:            &stubGatewayCache{},
+		cfg:              cfg,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     pool,
+	}
+
+	serverErrCh := make(chan error, 1)
+	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		ginCtx.Request = r.Clone(r.Context())
+		_, firstMsg, readErr := conn.Read(r.Context())
+		if readErr != nil {
+			serverErrCh <- readErr
+			return
+		}
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "tok-oauth", firstMsg, nil)
+	}))
+	defer wsServer.Close()
+
+	clientConn, _, err := coderws.Dial(context.Background(), "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	turnPayload := `{"type":"response.create","model":"gpt-5.4","store":false,"instructions":"help","input":[{"type":"reasoning","id":"rs_foreign","encrypted_content":"unknown-foreign-seal-after-restart","summary":[]},{"type":"message","role":"user","content":"continue"}]}`
+	require.NoError(t, clientConn.Write(context.Background(), coderws.MessageText, []byte(turnPayload)))
+
+	var gotTypes []string
+	for {
+		_, msg, readErr := clientConn.Read(context.Background())
+		require.NoError(t, readErr)
+		evType := gjson.GetBytes(msg, "type").String()
+		gotTypes = append(gotTypes, evType)
+		if evType == "response.completed" {
+			break
+		}
+	}
+	require.NotContains(t, gotTypes, "error", "invalid_encrypted_content must be stripped and retried without leaking error to client")
+	require.Contains(t, gotTypes, "response.output_text.delta")
+	require.Contains(t, gotTypes, "response.completed")
+
+	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+	require.NoError(t, <-serverErrCh)
+
+	// Verify second upstream write stripped the rejected encrypted reasoning item.
+	conn2.mu.Lock()
+	require.Len(t, conn2.writes, 1)
+	retryJSON := requestToJSONString(conn2.writes[0])
+	conn2.mu.Unlock()
+	require.NotContains(t, retryJSON, "unknown-foreign-seal-after-restart")
+	require.Contains(t, retryJSON, `"continue"`)
+}
+
+type activePingTestWSConn struct {
+	pingFunc func(ctx context.Context) error
+	closed   atomic.Bool
+}
+
+func (c *activePingTestWSConn) WriteJSON(context.Context, any) error        { return nil }
+func (c *activePingTestWSConn) ReadMessage(context.Context) ([]byte, error) { return nil, io.EOF }
+func (c *activePingTestWSConn) Ping(ctx context.Context) error              { return c.pingFunc(ctx) }
+func (c *activePingTestWSConn) Close() error                                { c.closed.Store(true); return nil }
+func (c *activePingTestWSConn) CloseNow() error                             { c.closed.Store(true); return nil }
+
+func TestOpenAICompactGuard_TripsResetsAndExpires(t *testing.T) {
+	guard := newOpenAICompactGuard()
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	guard.nowFunc = func() time.Time { return now }
+
+	// Auth errors and cancellations must not count.
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusUnauthorized, errors.New("401"))
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusForbidden, errors.New("403"))
+	guard.recordFailure(2, "thread-1", "gpt-5.4", 0, context.Canceled)
+	held, _ := guard.check(2, "thread-1", "gpt-5.4")
+	require.False(t, held)
+
+	// 2 failures do not trip yet; 3rd failure trips.
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusInternalServerError, errors.New("boom 1"))
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusServiceUnavailable, errors.New("boom 2"))
+	held, _ = guard.check(2, "thread-1", "gpt-5.4")
+	require.False(t, held)
+
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusBadGateway, errors.New("boom 3"))
+	held, reason := guard.check(2, "thread-1", "gpt-5.4")
+	require.True(t, held)
+	require.Equal(t, "boom 3", reason)
+
+	// Different conversation or model is unaffected.
+	heldOther, _ := guard.check(2, "thread-2", "gpt-5.4")
+	require.False(t, heldOther)
+
+	// Hold expires cleanly after 5 minutes.
+	now = now.Add(openAICompactGuardHoldFor)
+	held, _ = guard.check(2, "thread-1", "gpt-5.4")
+	require.False(t, held)
+
+	// Success clears counter immediately.
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusInternalServerError, errors.New("e1"))
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusInternalServerError, errors.New("e2"))
+	guard.recordSuccess(2, "thread-1", "gpt-5.4")
+	guard.recordFailure(2, "thread-1", "gpt-5.4", http.StatusInternalServerError, errors.New("e3"))
+	held, _ = guard.check(2, "thread-1", "gpt-5.4")
+	require.False(t, held)
+}
