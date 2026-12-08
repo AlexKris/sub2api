@@ -19,6 +19,7 @@ import (
 
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -788,11 +789,14 @@ func (b *codexWSSSEBody) Read(p []byte) (int, error) {
 		if err != nil {
 			b.done = true
 			b.kept.abort()
-			if coderws.CloseStatus(err) == coderws.StatusNormalClosure {
-				return 0, io.EOF
-			}
 			if b.closed.Load() {
 				return 0, io.ErrClosedPipe
+			}
+			if coderws.CloseStatus(err) == coderws.StatusNormalClosure {
+				// Peer closed normally before emitting a terminal response event
+				// (response.completed/failed/incomplete/done); report truncation
+				// instead of clean EOF so callers do not accept a cut stream.
+				return 0, io.ErrUnexpectedEOF
 			}
 			return 0, fmt.Errorf("codex websocket stream read: %w", err)
 		}
@@ -968,36 +972,27 @@ func filterCodexWSHandshakeResponseHeaders(hs http.Header) http.Header {
 	return out
 }
 
+// attachCodexWSHeaderClientMetadata splices Codex WS client_metadata fields in
+// place so every other byte of body (instructions, tools, input, key order, and
+// literal '<', '>', '&') stays byte-for-byte identical for prompt caching.
 func attachCodexWSHeaderClientMetadata(body []byte, headers http.Header) []byte {
 	turnState := strings.TrimSpace(headers.Get(openAIWSTurnStateHeader))
 	lite := strings.EqualFold(strings.TrimSpace(headers.Get(responsesLiteHeader)), "true")
 	if turnState == "" && !lite {
 		return body
 	}
-	var m map[string]any
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&m); err != nil || m == nil {
-		return body
-	}
-	cm, _ := m["client_metadata"].(map[string]any)
-	if cm == nil {
-		cm = make(map[string]any, 2)
-	}
+	out := body
 	if turnState != "" {
-		cm["x-codex-turn-state"] = turnState
-	}
-	if lite {
-		if _, exists := cm["ws_request_header_x_openai_internal_codex_responses_lite"]; !exists {
-			cm["ws_request_header_x_openai_internal_codex_responses_lite"] = "true"
+		if updated, err := sjson.SetBytes(out, "client_metadata."+openAICodexTurnStateHeader, turnState); err == nil {
+			out = updated
 		}
 	}
-	m["client_metadata"] = cm
-	rebuilt, err := json.Marshal(m)
-	if err != nil {
-		return body
+	if lite && !gjson.GetBytes(out, "client_metadata."+responsesLiteWSMetadataKey).Exists() {
+		if updated, err := sjson.SetBytes(out, "client_metadata."+responsesLiteWSMetadataKey, "true"); err == nil {
+			out = updated
+		}
 	}
-	return rebuilt
+	return out
 }
 
 func wrapCodexWSCreateMessage(body []byte) []byte {
@@ -1116,10 +1111,13 @@ func buildCodexWSDeltaMessage(kept *keptCodexWSSocket, shape *codexWSTurnShape) 
 	delta["type"] = "response.create"
 	delta["previous_response_id"] = kept.lastResponseID
 	delta["input"] = shape.items[suffixStart:]
-	encoded, err := json.Marshal(delta)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(delta); err != nil {
 		return nil, "marshal", ""
 	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 	return encoded, "", ""
 }
 

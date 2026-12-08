@@ -1610,6 +1610,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		return nil, err
 	}
 
+	if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
+		body = fittedBody
+	}
 	if cleaned, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, body, false); len(cleaned) > 0 {
 		body = cleaned
 	}

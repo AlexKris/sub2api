@@ -941,7 +941,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if bridgeTurnState := strings.TrimSpace(result.ResponseHeaders.Get(openAIWSTurnStateHeader)); bridgeTurnState != "" {
 				// Follow-up turns on this bridge retain their own upstream state;
 				// publishing it by session hash would leak it to independent bridges.
+				// Still record ownership in byState/byTurn so failover to another
+				// account strips this blob rather than leaking it cross-account.
 				turnState = bridgeTurnState
+				s.recordOpenAICodexTurnState(c, account, bridgeTurnState, currentBridgePayload.payloadRaw)
 			}
 			if contextWindowBoundary.WindowID != "" {
 				lastBridgeWindowID = contextWindowBoundary.WindowID
