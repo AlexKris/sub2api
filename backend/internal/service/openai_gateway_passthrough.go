@@ -593,6 +593,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		return nil, normalizeErr
 	}
 
+	if cleaned, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, body, false); len(cleaned) > 0 {
+		body = cleaned
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err

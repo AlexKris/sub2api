@@ -2328,6 +2328,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 
+		if syncedPayload, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, currentPayload, true); len(syncedPayload) > 0 {
+			currentPayload = syncedPayload
+			currentPayloadBytes = len(currentPayload)
+		}
+
 		allowPrevResponseRecovery := !turnPrevRecoveryTried &&
 			s.openAIWSIngressPreviousResponseRecoveryEnabled() &&
 			currentPreviousResponseID != "" &&

@@ -582,3 +582,65 @@ func TestCodexTurnStateCache_TTLAndConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSyncOpenAICodexTurnStateClientMetadata(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	acctA := &Account{ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	acctB := &Account{ID: 202, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	acctAPIKey := &Account{ID: 303, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+
+	c, _ := newTurnStateTestContext(t, 11, "sess-ws-cm")
+	c.Request.Header.Set("X-Codex-Turn-Metadata", `{"thread_id":"thr-cm","turn_id":"turn-cm-1"}`)
+
+	// Record A's turn-state for (acctA, thr-cm, turn-cm-1).
+	svc.recordOpenAICodexTurnState(c, acctA, "blob-cm-A", nil)
+
+	// 1. WS frame carrying A's blob in client_metadata moving to B -> must strip foreign blob.
+	payloadWithA := []byte(`{"type":"response.create","model":"gpt-5.4","client_metadata":{"x-codex-turn-state":"blob-cm-A","x-codex-turn-metadata":"{\"thread_id\":\"thr-cm\",\"turn_id\":\"turn-cm-1\"}"}}`)
+	outB, stateB, srcB := svc.syncOpenAICodexTurnStateClientMetadata(c, acctB, payloadWithA, true)
+	require.Equal(t, "stripped_foreign", srcB)
+	require.Empty(t, stateB)
+	require.False(t, gjson.GetBytes(outB, "client_metadata.x-codex-turn-state").Exists())
+	require.NotEmpty(t, gjson.GetBytes(outB, "client_metadata.x-codex-turn-metadata").String())
+
+	// 2. WS frame on same turn omitting x-codex-turn-state on A -> auto-injects A's cached blob.
+	payloadNoState := []byte(`{"type":"response.create","model":"gpt-5.4","client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"thr-cm\",\"turn_id\":\"turn-cm-1\"}"}}`)
+	outA, stateA, srcA := svc.syncOpenAICodexTurnStateClientMetadata(c, acctA, payloadNoState, true)
+	require.Equal(t, "cache_injected", srcA)
+	require.Equal(t, "blob-cm-A", stateA)
+	require.Equal(t, "blob-cm-A", gjson.GetBytes(outA, "client_metadata.x-codex-turn-state").String())
+
+	// 3. Returning to A carrying B's blob in client_metadata -> replaces with A's cached blob.
+	svc.recordOpenAICodexTurnState(c, acctB, "blob-cm-B", nil)
+	payloadWithB := []byte(`{"type":"response.create","model":"gpt-5.4","client_metadata":{"x-codex-turn-state":"blob-cm-B","x-codex-turn-metadata":"{\"thread_id\":\"thr-cm\",\"turn_id\":\"turn-cm-1\"}"}}`)
+	outReturnA, stateReturnA, srcReturnA := svc.syncOpenAICodexTurnStateClientMetadata(c, acctA, payloadWithB, true)
+	require.Equal(t, "cache_injected", srcReturnA)
+	require.Equal(t, "blob-cm-A", stateReturnA)
+	require.Equal(t, "blob-cm-A", gjson.GetBytes(outReturnA, "client_metadata.x-codex-turn-state").String())
+
+	// 4. HTTP mode (injectIfMissing=false) never injects when absent, but still strips foreign blobs.
+	outHTTPNoInject, _, srcHTTPNoInject := svc.syncOpenAICodexTurnStateClientMetadata(c, acctA, payloadNoState, false)
+	require.Equal(t, "none", srcHTTPNoInject)
+	require.Equal(t, payloadNoState, outHTTPNoInject)
+	outHTTPStrip, _, srcHTTPStrip := svc.syncOpenAICodexTurnStateClientMetadata(c, acctB, payloadWithA, false)
+	require.Equal(t, "cache_injected", srcHTTPStrip)
+	require.Equal(t, "blob-cm-B", gjson.GetBytes(outHTTPStrip, "client_metadata.x-codex-turn-state").String())
+
+	// 5. Unknown-owner client blob on a fresh session is preserved untouched; non-Codex account untouched.
+	cFresh, _ := newTurnStateTestContext(t, 12, "sess-unknown")
+	payloadUnknown := []byte(`{"type":"response.create","client_metadata":{"x-codex-turn-state":"blob-unknown"}}`)
+	outUnk, stateUnk, srcUnk := svc.syncOpenAICodexTurnStateClientMetadata(cFresh, acctA, payloadUnknown, true)
+	require.Equal(t, "client", srcUnk)
+	require.Equal(t, "blob-unknown", stateUnk)
+	require.Equal(t, payloadUnknown, outUnk)
+
+	outKey, _, srcKey := svc.syncOpenAICodexTurnStateClientMetadata(c, acctAPIKey, payloadWithA, true)
+	require.Equal(t, "none", srcKey)
+	require.Equal(t, payloadWithA, outKey)
+
+	// 6. attachCodexWSHeaderClientMetadata overwrites stale client_metadata.x-codex-turn-state.
+	hdr := http.Header{}
+	hdr.Set(openAIWSTurnStateHeader, "blob-fresh-header")
+	rebuilt := attachCodexWSHeaderClientMetadata(payloadWithA, hdr)
+	require.Equal(t, "blob-fresh-header", gjson.GetBytes(rebuilt, "client_metadata.x-codex-turn-state").String())
+}
