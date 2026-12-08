@@ -379,3 +379,18 @@ func TestFitOpenAICodexInlineImages_ConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCodexImageHeaderHolds_OverflowSafe(t *testing.T) {
+	// 1.5e9 * 1.5e9 * 8 overflows int64 if multiplied naively; must cap at codexImageHoldsMost.
+	holds, ok := codexImageHeaderHolds(image.Config{
+		ColorModel: color.RGBA64Model,
+		Width:      1_500_000_000,
+		Height:     1_500_000_000,
+	}, "png")
+	require.True(t, ok)
+	require.Equal(t, codexImageHoldsMost, holds)
+
+	// Zero or negative dimensions must be rejected.
+	_, ok = codexImageHeaderHolds(image.Config{ColorModel: color.RGBAModel, Width: 0, Height: 100}, "png")
+	require.False(t, ok)
+}

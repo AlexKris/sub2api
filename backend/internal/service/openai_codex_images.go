@@ -434,11 +434,11 @@ func codexImageHeaderHolds(cfg image.Config, format string) (int, bool) {
 	case format == "png" && (cfg.ColorModel == color.RGBA64Model || cfg.ColorModel == color.NRGBA64Model):
 		bytesPerPixel = 8
 	}
-	pixels := int64(cfg.Width) * int64(cfg.Height)
-	if pixels <= 0 || pixels*int64(bytesPerPixel) > codexImageHoldsMost {
+	maxPixels := int64(codexImageHoldsMost) / int64(bytesPerPixel)
+	if int64(cfg.Width) > maxPixels/int64(cfg.Height) {
 		return codexImageHoldsMost, true
 	}
-	return int(pixels) * bytesPerPixel, true
+	return int(int64(cfg.Width)*int64(cfg.Height)) * bytesPerPixel, true
 }
 
 func codexImageEstimateHolds(url string) int {
@@ -499,6 +499,9 @@ func refitCodexImage(accountID int64, b64 string, limits codexImageLimits) codex
 	}
 	if err != nil {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] WARN codex_image_fit_skip account_id=%d reason=decode_failed format=%s raw_bytes=%d", accountID, format, len(raw))
+		return codexImageFitEntry{}
+	}
+	if src == nil || src.Bounds().Dx() <= 0 || src.Bounds().Dy() <= 0 {
 		return codexImageFitEntry{}
 	}
 	codexImageRefitCount.Add(1)

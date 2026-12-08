@@ -1419,3 +1419,61 @@ func TestCodexWSTransport_RespectsUpstreamAdaptiveMaxMessageBytesHeader(t *testi
 	require.False(t, wsTransport.isTooBigShunned(accountID, 100*1024))
 	require.True(t, wsTransport.isTooBigShunned(accountID, 150*1024), "payload exceeding observed upstream WS limit minus safety margin must immediately bypass WS to HTTP+zstd")
 }
+
+func TestCodexWSTransport_AttachClientMetadataPreservesBytesAndNoHTMLEscape(t *testing.T) {
+	// Keep non-alphabetical key order and literal '<', '>', '&' characters.
+	raw := []byte(`{"z_instructions":"<system>a & b</system>","a_model":"gpt-5.4","input":[{"type":"message","role":"user","content":"<tag>hi</tag>"}]}`)
+	hdr := http.Header{}
+	hdr.Set(openAIWSTurnStateHeader, "turn-state-blob-1")
+	hdr.Set(responsesLiteHeader, "true")
+
+	out := attachCodexWSHeaderClientMetadata(raw, hdr)
+	// Prefix before closing brace must remain byte-for-byte identical (no key sorting, no \u003c escaping).
+	require.True(t, bytes.HasPrefix(out, raw[:len(raw)-1]), "prompt prefix bytes must remain byte-for-byte identical")
+	require.Contains(t, string(out), `<system>a & b</system>`)
+	require.NotContains(t, string(out), `\u003c`)
+	require.Equal(t, "turn-state-blob-1", gjson.GetBytes(out, "client_metadata.x-codex-turn-state").String())
+	require.Equal(t, "true", gjson.GetBytes(out, "client_metadata."+responsesLiteWSMetadataKey).String())
+}
+
+func TestCodexWSTransport_PrematureNormalCloseReturnsUnexpectedEOF(t *testing.T) {
+	rawConn := &codexWSPrematureCloseConn{
+		frames: [][]byte{
+			[]byte(`{"type":"response.created","response":{"id":"resp_cut"}}`),
+		},
+		closeErr: coderws.CloseError{Code: coderws.StatusNormalClosure, Reason: "server restart"},
+	}
+	conn := newOpenAIWSConn("codex_cut_1", 1, rawConn, nil)
+	body := &codexWSSSEBody{
+		ctx:         context.Background(),
+		kept:        &keptCodexWSSocket{conn: conn},
+		readTimeout: time.Second,
+	}
+
+	buf := make([]byte, 4096)
+	n, err := body.Read(buf)
+	require.NoError(t, err)
+	require.Contains(t, string(buf[:n]), "response.created")
+
+	// Next read sees StatusNormalClosure before response.completed -> must return io.ErrUnexpectedEOF.
+	_, err = body.Read(buf)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+type codexWSPrematureCloseConn struct {
+	frames   [][]byte
+	closeErr error
+	idx      int
+}
+
+func (c *codexWSPrematureCloseConn) WriteJSON(context.Context, any) error { return nil }
+func (c *codexWSPrematureCloseConn) Ping(context.Context) error           { return nil }
+func (c *codexWSPrematureCloseConn) Close() error                         { return nil }
+func (c *codexWSPrematureCloseConn) ReadMessage(context.Context) ([]byte, error) {
+	if c.idx < len(c.frames) {
+		f := c.frames[c.idx]
+		c.idx++
+		return f, nil
+	}
+	return nil, c.closeErr
+}

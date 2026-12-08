@@ -857,6 +857,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
 	turnState, _ := s.resolveOpenAICodexTurnStateForAccount(c, account, nil, firstClientMessage)
+	if syncedFirst, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, firstClientMessage, true); len(syncedFirst) > 0 {
+		firstClientMessage = syncedFirst
+	}
 	headers, _, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
@@ -1293,6 +1296,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if msgType == coderws.MessageText && writeErr == nil {
 					eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 					markOpenAIWSClientVisibleFailure(c, eventType, payload)
+					if eventType == codexResponseMetadataEventType {
+						if metaTurnState := extractOpenAICodexTurnStateFromMetadataEvent(payload); metaTurnState != "" {
+							s.recordOpenAICodexTurnState(c, account, metaTurnState, nil)
+						}
+					}
 				}
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
