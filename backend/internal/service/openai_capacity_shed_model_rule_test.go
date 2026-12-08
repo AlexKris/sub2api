@@ -143,7 +143,7 @@ func TestOpenAICapacityShedModelRule_ProtectionBoundaries(t *testing.T) {
 			svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
 			payload := []byte(`{"type":"error","error":{"code":"server_is_overloaded","message":"overloaded"}}`)
 			failover := svc.newOpenAIStreamFailoverErrorWithModel(nil, account, false, "", payload, "overloaded", tt.model)
-			require.True(t, failover.RetryableOnSameAccount)
+			require.Equal(t, account.IsPoolMode(), failover.RetryableOnSameAccount)
 			require.True(t, failover.RequestScopedTransient)
 			require.Empty(t, repo.modelRateLimitCalls)
 			require.Zero(t, repo.tempCalls)
@@ -190,7 +190,7 @@ func TestOpenAICapacityShedModelRule_ErrorFieldsOnly(t *testing.T) {
 			payload := []byte(tt.payload)
 			failover := svc.newOpenAIStreamFailoverErrorWithModel(nil, account, false, "", payload,
 				extractOpenAISSEErrorMessage(payload), "gpt-6.1-sol")
-			require.Equal(t, !tt.matched, failover.RetryableOnSameAccount)
+			require.False(t, failover.RetryableOnSameAccount)
 			require.True(t, failover.RequestScopedTransient)
 			if tt.matched {
 				require.Len(t, repo.modelRateLimitCalls, 1)
@@ -212,6 +212,6 @@ func TestOpenAICapacityShedModelRule_OtherPlatformKeepsDefault(t *testing.T) {
 	failover := svc.newOpenAIStreamFailoverErrorWithModel(nil, account, false, "", payload, "overloaded", "grok-4")
 	require.Empty(t, repo.modelRateLimitCalls)
 	require.Zero(t, repo.tempCalls)
-	require.True(t, failover.RetryableOnSameAccount)
+	require.False(t, failover.RetryableOnSameAccount)
 	require.True(t, failover.RequestScopedTransient)
 }

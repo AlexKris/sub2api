@@ -350,6 +350,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		c.Set("openai_passthrough", true)
 	}
 
+	if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
+		body = fittedBody
+	}
+
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
@@ -610,8 +614,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
-	// 剥离后再出站（openai_codex_turn_state.go）。
-	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	// 剥离后再出站；若缺失或剥离后同账号同回合命中服务端缓存，则自动补注。
+	s.resolveOpenAICodexTurnStateForAccount(c, account, req.Header, body)
 
 	// 覆盖入站鉴权残留，并注入上游认证
 	req.Header.Del("authorization")
@@ -2006,20 +2010,12 @@ func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []b
 	return openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account, nil, payload, message)
 }
 
-func openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account *Account, headers http.Header, payload []byte, message string) bool {
-	if account == nil {
+func openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account *Account, _ http.Header, payload []byte, message string) bool {
+	if account == nil || !account.IsPoolMode() {
 		return false
 	}
-	// 容量降载是请求级信号，不是账号级故障：短时过载先在同一账号上做有界重试；
-	// 若上游明确建议等待时长超过单次同号重试预算上限，非池模式单凭据账号不再盲目原地重放，直接优先尝试其他可用账号。
 	if isOpenAIUpstreamCapacityShedEvent(payload) {
-		upstreamRetryAfter, _ := parseUpstreamRetryAfterDelay(headers, payload)
-		if openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
-			return true
-		}
-	}
-	if !account.IsPoolMode() {
-		return false
+		return true
 	}
 	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
 	return account.IsPoolModeRetryableStatus(semanticStatus) ||

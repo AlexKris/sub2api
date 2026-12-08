@@ -847,12 +847,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
 		isCodexCLI = true
 	}
-	turnState := ""
 	turnMetadata := ""
 	if c != nil {
-		turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
+	turnState, _ := s.resolveOpenAICodexTurnStateForAccount(c, account, nil, firstClientMessage)
 	headers, _, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
@@ -893,6 +892,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		cancelDial()
 		if err == nil {
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
+			if hsTurnState := extractOpenAICodexTurnState(handshakeHeaders); hsTurnState != "" {
+				s.recordOpenAICodexTurnState(c, account, hsTurnState, firstClientMessage)
+			}
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError

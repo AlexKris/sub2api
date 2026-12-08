@@ -63,17 +63,18 @@ func TestTempUnscheduleRetryableErrorSkipsRequestScopedTransient(t *testing.T) {
 	})
 }
 
-// 非池模式账号同样要先在同账号重试：换号不改变降载因素。
-func TestStreamFailedEventCapacityShedRetriesOnSameAccount(t *testing.T) {
+// Non-pool OAuth accounts switch immediately on capacity shed; explicit pool-mode accounts still retry locally.
+func TestStreamFailedEventCapacityShedRetriesOnlyInPoolMode(t *testing.T) {
 	nonPool := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	pool := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"pool_mode": true}}
 
 	for _, code := range []string{"server_is_overloaded", "slow_down"} {
 		payload := []byte(`{"type":"response.failed","response":{"error":{"code":"` + code + `"}}}`)
 		require.True(t, isOpenAIUpstreamCapacityShedEvent(payload), code)
-		require.True(t, openAIStreamFailedEventRetryableOnSameAccount(nonPool, payload, "overloaded"), code)
+		require.False(t, openAIStreamFailedEventRetryableOnSameAccount(nonPool, payload, "overloaded"), code)
+		require.True(t, openAIStreamFailedEventRetryableOnSameAccount(pool, payload, "overloaded"), code)
 	}
 
-	// 非降载的 failed 事件在非池模式下仍不做同账号重试，避免放大改动面。
 	other := []byte(`{"type":"response.failed","response":{"error":{"code":"server_error"}}}`)
 	require.False(t, isOpenAIUpstreamCapacityShedEvent(other))
 	require.False(t, openAIStreamFailedEventRetryableOnSameAccount(nonPool, other, "boom"))
@@ -89,7 +90,7 @@ func TestOpenAIHTTPCapacityShedIsRequestScopedForOAuthAccounts(t *testing.T) {
 		false,
 	)
 
-	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, failoverErr.RetryableOnSameAccount)
 	require.True(t, failoverErr.RequestScopedTransient)
 
 	repo := &capacityShedAccountRepoStub{}
@@ -121,58 +122,55 @@ func TestOpenAICapacityShedHonorsRetryAfter(t *testing.T) {
 		wantSameAccountTry bool
 	}{
 		{
-			name:               "missing retry-after keeps same-account retry",
+			name:               "missing retry-after switches immediately for non-pool",
 			body:               `{"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`,
 			wantDelay:          0,
 			wantUpstreamHint:   0,
-			wantSameAccountTry: true,
+			wantSameAccountTry: false,
 		},
 		{
-			name:               "http seconds within budget",
+			name:               "http seconds bounded for pool caller",
 			headers:            http.Header{"Retry-After": []string{"6"}},
-			wantDelay:          6 * time.Second,
-			wantUpstreamHint:   6 * time.Second,
-			wantSameAccountTry: true,
-		},
-		{
-			name:               "http milliseconds within budget",
-			headers:            http.Header{"Retry-After-Ms": []string{"6000"}},
-			wantDelay:          6 * time.Second,
-			wantUpstreamHint:   6 * time.Second,
-			wantSameAccountTry: true,
-		},
-		{
-			name:               "body seconds within budget",
-			body:               `{"error":{"headers":{"retry-after":"7"},"message":"Our servers are currently overloaded. Please try again later."}}`,
-			wantDelay:          7 * time.Second,
-			wantUpstreamHint:   7 * time.Second,
-			wantSameAccountTry: true,
-		},
-		{
-			name:               "body milliseconds within budget",
-			body:               `{"response":{"error":{"headers":{"retry-after-ms":"7000"},"message":"Our servers are currently overloaded. Please try again later."}}}`,
-			wantDelay:          7 * time.Second,
-			wantUpstreamHint:   7 * time.Second,
-			wantSameAccountTry: true,
-		},
-		{
-			name:               "exact max delay boundary still retries same account",
-			headers:            http.Header{"Retry-After": []string{"8"}},
+			callerSameAccount:  true,
 			wantDelay:          openAIRequestScopedRetryMaxDelay,
-			wantUpstreamHint:   openAIRequestScopedRetryMaxDelay,
+			wantUpstreamHint:   6 * time.Second,
+			wantSameAccountTry: true,
+		},
+		{
+			name:               "http milliseconds within budget for pool caller",
+			headers:            http.Header{"Retry-After-Ms": []string{"150"}},
+			callerSameAccount:  true,
+			wantDelay:          150 * time.Millisecond,
+			wantUpstreamHint:   150 * time.Millisecond,
+			wantSameAccountTry: true,
+		},
+		{
+			name:               "body seconds bounded for pool caller",
+			body:               `{"error":{"headers":{"retry-after":"7"},"message":"Our servers are currently overloaded. Please try again later."}}`,
+			callerSameAccount:  true,
+			wantDelay:          openAIRequestScopedRetryMaxDelay,
+			wantUpstreamHint:   7 * time.Second,
+			wantSameAccountTry: true,
+		},
+		{
+			name:               "body milliseconds bounded for pool caller",
+			body:               `{"response":{"error":{"headers":{"retry-after-ms":"7000"},"message":"Our servers are currently overloaded. Please try again later."}}}`,
+			callerSameAccount:  true,
+			wantDelay:          openAIRequestScopedRetryMaxDelay,
+			wantUpstreamHint:   7 * time.Second,
 			wantSameAccountTry: true,
 		},
 		{
 			name:               "long http retry-after skips non-pool same-account retry",
 			headers:            http.Header{"Retry-After": []string{"60"}},
-			wantDelay:          openAIRequestScopedRetryMaxDelay,
+			wantDelay:          0,
 			wantUpstreamHint:   60 * time.Second,
 			wantSameAccountTry: false,
 		},
 		{
 			name:               "long event retry-after skips non-pool same-account retry",
 			body:               `{"type":"error","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later.","headers":{"retry-after":"315"}}}`,
-			wantDelay:          openAIRequestScopedRetryMaxDelay,
+			wantDelay:          0,
 			wantUpstreamHint:   315 * time.Second,
 			wantSameAccountTry: false,
 		},
@@ -211,7 +209,7 @@ func TestOpenAIStreamCapacityShedLongRetryAfterSkipsSameAccountReplay(t *testing
 			wantSameAccount bool
 			wantHint        time.Duration
 		}{
-			{name: "short_7s_oauth", retryAfter: "7", wantSameAccount: true, wantHint: 7 * time.Second},
+			{name: "short_7s_oauth_switches", retryAfter: "7", wantSameAccount: false, wantHint: 7 * time.Second},
 			{name: "long_315s_oauth_switches", retryAfter: "315", wantSameAccount: false, wantHint: 315 * time.Second},
 			{name: "long_315s_pool_keeps_retry", retryAfter: "315", poolMode: true, wantSameAccount: true, wantHint: 315 * time.Second},
 		} {
@@ -366,7 +364,7 @@ func TestOpenAIStreamMetadataAndKeepaliveBeforeOverloadFailOver(t *testing.T) {
 			require.Error(t, err)
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
-			require.True(t, failoverErr.RetryableOnSameAccount)
+			require.False(t, failoverErr.RetryableOnSameAccount)
 			require.True(t, failoverErr.RequestScopedTransient)
 			require.Equal(t, http.StatusServiceUnavailable, failoverErr.ClientStatusCode)
 			require.Contains(t, failoverErr.ClientMessage, "servers are currently overloaded")
@@ -488,7 +486,7 @@ func TestOpenAIStreamKeepaliveOnlyFailureDoesNotRecordFirstToken(t *testing.T) {
 			}
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
-			require.True(t, failoverErr.RetryableOnSameAccount)
+			require.False(t, failoverErr.RetryableOnSameAccount)
 			require.True(t, failoverErr.RequestScopedTransient)
 			if !passthrough {
 				// Only the upstream keepalive event reaches the client before first output.
@@ -537,7 +535,7 @@ func TestOpenAIStreamCapacityShedErrorFramePrecedingFailedStillFailsOver(t *test
 	require.Error(t, err)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, failoverErr.RetryableOnSameAccount)
 	require.True(t, failoverErr.RequestScopedTransient)
 	require.False(t, c.Writer.Written())
 	require.Empty(t, rec.Body.String())

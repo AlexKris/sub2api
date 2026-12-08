@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	openAIWSConnMaxAge          = 60 * time.Minute
+	openAIWSConnMaxAge          = 55 * time.Minute
 	openAIWSConnHealthCheckIdle = 90 * time.Second
 	// 仅对没有常驻读循环的连接实现生效：这类连接空闲时无人应答上游 ping，须在
 	// 上游保活窗口到期前回收。coder/websocket 连接由池常驻读循环应答 ping，不受此阈值约束。
@@ -34,6 +34,15 @@ const (
 
 	openAIWSPrewarmFailureWindow   = 30 * time.Second
 	openAIWSPrewarmFailureSuppress = 2
+)
+
+// Active-turn WS liveness probe bounds: when an active read receives no frame
+// for openAIWSActiveReadQuietInterval, send a control Ping and require a Pong
+// within openAIWSActiveReadPongTimeout. A live thinking model answers Ping while
+// silent NAT/proxy drops are caught in ~50s instead of waiting out ReadTimeout.
+var (
+	openAIWSActiveReadQuietInterval = 30 * time.Second
+	openAIWSActiveReadPongTimeout   = 20 * time.Second
 )
 
 var (
@@ -289,9 +298,11 @@ type openAIWSConn struct {
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
 	routingAffinity        string
 
-	leaseCh   chan struct{}
-	closedCh  chan struct{}
-	closeOnce sync.Once
+	leaseCh    chan struct{}
+	closedCh   chan struct{}
+	connCtx    context.Context
+	connCancel context.CancelFunc
+	closeOnce  sync.Once
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
@@ -305,6 +316,9 @@ type openAIWSConn struct {
 	readerLoopErrMu      sync.Mutex
 	readerLoopErr        error
 	readerLoopPeerClosed atomic.Bool
+	framesReceived       atomic.Int64
+	activePingInFlight   atomic.Bool
+	activePingErr        atomic.Pointer[error]
 	// onPeerClosed 由池在建连后设置：上游主动关闭时立刻把连接移出账号池，不等清理周期。
 	onPeerClosed atomic.Pointer[func()]
 	// unusable 表示空闲期收到数据被判为脏连接：持有令牌不再借出，由池在锁外关闭。
@@ -318,12 +332,15 @@ type openAIWSConn struct {
 
 func newOpenAIWSConn(id string, _ int64, ws openAIWSClientConn, handshakeHeaders http.Header) *openAIWSConn {
 	now := time.Now()
+	connCtx, connCancel := context.WithCancel(context.Background())
 	conn := &openAIWSConn{
 		id:               id,
 		ws:               ws,
 		handshakeHeaders: cloneHeader(handshakeHeaders),
 		leaseCh:          make(chan struct{}, 1),
 		closedCh:         make(chan struct{}),
+		connCtx:          connCtx,
+		connCancel:       connCancel,
 	}
 	conn.leaseCh <- struct{}{}
 	conn.createdAtNano.Store(now.UnixNano())
@@ -372,6 +389,7 @@ func (c *openAIWSConn) runReaderLoop() {
 			}
 			return
 		}
+		c.framesReceived.Add(1)
 		select {
 		case c.readerLoopResults <- payload:
 		case <-c.closedCh:
@@ -405,6 +423,9 @@ func (c *openAIWSConn) readerLoopPending() bool {
 }
 
 func (c *openAIWSConn) readerLoopError() error {
+	if pingErr := c.activePingErr.Load(); pingErr != nil && *pingErr != nil {
+		return *pingErr
+	}
 	c.readerLoopErrMu.Lock()
 	defer c.readerLoopErrMu.Unlock()
 	if c.readerLoopErr != nil {
@@ -557,6 +578,9 @@ func (c *openAIWSConn) closeWith(force bool) {
 	}
 	c.closeOnce.Do(func() {
 		close(c.closedCh)
+		if c.connCancel != nil {
+			c.connCancel()
+		}
 		if c.ws != nil {
 			if forceCloser, ok := c.ws.(openAIWSForceCloser); ok && force {
 				_ = forceCloser.CloseNow()
@@ -658,18 +682,100 @@ func (c *openAIWSConn) readMessage(readCtx context.Context) ([]byte, error) {
 		c.touch()
 		return payload, nil
 	}
-	select {
-	case payload, ok := <-c.readerLoopResults:
-		if !ok {
-			return nil, c.readerLoopError()
+	quietInterval := openAIWSActiveReadQuietInterval
+	pongTimeout := openAIWSActiveReadPongTimeout
+	if quietInterval <= 0 || pongTimeout <= 0 {
+		select {
+		case payload, ok := <-c.readerLoopResults:
+			if !ok {
+				return nil, c.readerLoopError()
+			}
+			c.touch()
+			return payload, nil
+		case <-readCtx.Done():
+			// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
+			// 已不响应，直接切断而不做关闭握手。
+			c.abort()
+			return nil, readCtx.Err()
 		}
-		c.touch()
-		return payload, nil
-	case <-readCtx.Done():
-		// 与库在 ctx 取消时切断连接的语义一致：读超时后消息边界已不可信，且对端多半
-		// 已不响应，直接切断而不做关闭握手。
-		c.abort()
-		return nil, readCtx.Err()
+	}
+
+	quietTimer := time.NewTimer(quietInterval)
+	defer func() {
+		if !quietTimer.Stop() {
+			select {
+			case <-quietTimer.C:
+			default:
+			}
+		}
+	}()
+	for {
+		select {
+		case payload, ok := <-c.readerLoopResults:
+			if !ok {
+				return nil, c.readerLoopError()
+			}
+			c.touch()
+			return payload, nil
+		case <-readCtx.Done():
+			c.abort()
+			return nil, readCtx.Err()
+		case <-quietTimer.C:
+			// Never cancel the ping context when a normal data frame arrives:
+			// coder/websocket's writeControl closes the connection if its context
+			// is canceled mid-write. Scope pingCtx to connCtx + pongTimeout so
+			// any concurrent ping finishes peacefully when data arrives.
+			if !c.activePingInFlight.CompareAndSwap(false, true) {
+				quietTimer.Reset(quietInterval)
+				continue
+			}
+			framesBeforePing := c.framesReceived.Load()
+			pingDone := make(chan error, 1)
+			go func() {
+				defer c.activePingInFlight.Store(false)
+				baseCtx := c.connCtx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				pingCtx, pingCancel := context.WithTimeout(baseCtx, pongTimeout)
+				defer pingCancel()
+				pingErr := c.ws.Ping(pingCtx)
+				if pingErr != nil && baseCtx.Err() == nil && c.framesReceived.Load() == framesBeforePing {
+					wrapped := fmt.Errorf("openai ws active keepalive ping failed: %w", pingErr)
+					c.activePingErr.Store(&wrapped)
+					c.abort()
+				}
+				pingDone <- pingErr
+			}()
+			select {
+			case payload, ok := <-c.readerLoopResults:
+				if !ok {
+					return nil, c.readerLoopError()
+				}
+				c.touch()
+				return payload, nil
+			case <-readCtx.Done():
+				c.abort()
+				return nil, readCtx.Err()
+			case pingErr := <-pingDone:
+				if pingErr != nil {
+					if readCtx.Err() != nil {
+						c.abort()
+						return nil, readCtx.Err()
+					}
+					if c.framesReceived.Load() != framesBeforePing {
+						// Peer emitted live data while waiting for pong; connection is alive.
+						c.touch()
+						quietTimer.Reset(quietInterval)
+						continue
+					}
+					c.abort()
+					return nil, fmt.Errorf("openai ws active keepalive ping failed: %w", pingErr)
+				}
+				c.touch()
+				quietTimer.Reset(quietInterval)
+			}
+		}
 	}
 }
 
@@ -2135,7 +2241,9 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 			return nil, err
 		}
 	}
+	applyCodexCookiesToWSHeaders(req.Account, req.WSURL, headers)
 	conn, status, handshakeHeaders, err := p.clientDialer.Dial(ctx, req.WSURL, headers, req.ProxyURL)
+	recordCodexCookiesFromWSHeaders(req.Account, req.WSURL, handshakeHeaders)
 	if err != nil {
 		var handshakeErr *openAIWSHandshakeError
 		var responseBody []byte

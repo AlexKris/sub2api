@@ -13,6 +13,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -55,6 +56,14 @@ func (u *astraProCapturedUpstream) Do(req *http.Request, _ string, accountID int
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	body, _ := io.ReadAll(req.Body)
+	if req.Header.Get("Content-Encoding") == "zstd" && len(body) > 0 {
+		if dec, err := zstd.NewReader(nil); err == nil {
+			if decoded, decErr := dec.DecodeAll(body, nil); decErr == nil {
+				body = decoded
+			}
+			dec.Close()
+		}
+	}
 	u.urls = append(u.urls, req.URL.String())
 	u.accountIDs = append(u.accountIDs, accountID)
 	u.bodies = append(u.bodies, body)

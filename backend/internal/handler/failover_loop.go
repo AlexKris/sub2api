@@ -43,6 +43,9 @@ const (
 	// Service 层在 SingleAccountRetry 模式下已做充分原地重试（最多 3 次、总等待 30s），
 	// Handler 层只需短暂间隔后重新进入 Service 层即可。
 	singleAccountBackoffDelay = 2 * time.Second
+	// maxTransientCapacitySwitches 针对请求级瞬时过载（server_is_overloaded / slow_down）
+	// 扩大换号预算至 27 次（含首轮共 28 次尝试），配合整池快速多轮切换缓解突发 503。
+	maxTransientCapacitySwitches = 27
 	// maxProfitVetoAttempts 单次请求内允许的分组利润门终检否决次数上限。
 	// 利润否决不产生上游请求，因此不会推进 SwitchCount；没有独立上限的话，
 	// 「选号 → 终检否决 → 重选」在候选池与账号快照短暂不一致时可以空转很久。
@@ -192,6 +195,62 @@ func effectiveSameAccountRetryLimit(failoverErr *service.UpstreamFailoverError, 
 		return failoverErr.SameAccountRetryMax
 	}
 	return limit
+}
+
+var transientCapacityPoolPassDelays = [...]time.Duration{
+	300 * time.Millisecond,
+	600 * time.Millisecond,
+	1000 * time.Millisecond,
+}
+
+func effectiveMaxAccountSwitches(baseMax int, failoverErr *service.UpstreamFailoverError) int {
+	if failoverErr != nil && failoverErr.RequestScopedTransient && maxTransientCapacitySwitches > baseMax {
+		return maxTransientCapacitySwitches
+	}
+	return baseMax
+}
+
+func transientCapacityPoolPassDelayFor(passIndex int) time.Duration {
+	if passIndex < 0 {
+		passIndex = 0
+	}
+	if passIndex >= len(transientCapacityPoolPassDelays) {
+		return transientCapacityPoolPassDelays[len(transientCapacityPoolPassDelays)-1]
+	}
+	return transientCapacityPoolPassDelays[passIndex]
+}
+
+// retryTransientCapacityPoolPass clears only transient capacity-shed exclusions once
+// every candidate account in the pool has been tried, allowing remaining switch budget
+// to run additional fast passes without overriding permanent exclusions (e.g. profit veto).
+func retryTransientCapacityPoolPass(
+	ctx context.Context,
+	failedAccountIDs map[int64]struct{},
+	transientCapacityFailedIDs map[int64]struct{},
+	lastFailoverErr *service.UpstreamFailoverError,
+	switchCount int,
+	baseMaxAccountSwitches int,
+	passCount *int,
+) (shouldContinue bool, canceled bool) {
+	effectiveMax := effectiveMaxAccountSwitches(baseMaxAccountSwitches, lastFailoverErr)
+	if len(transientCapacityFailedIDs) == 0 || lastFailoverErr == nil || !lastFailoverErr.RequestScopedTransient || switchCount > effectiveMax {
+		return false, false
+	}
+	passIndex := 0
+	if passCount != nil {
+		passIndex = *passCount
+	}
+	if !sleepWithContext(ctx, transientCapacityPoolPassDelayFor(passIndex)) {
+		return false, true
+	}
+	if passCount != nil {
+		*passCount++
+	}
+	for id := range transientCapacityFailedIDs {
+		delete(failedAccountIDs, id)
+	}
+	clear(transientCapacityFailedIDs)
+	return true, false
 }
 
 // FailoverState 跨循环迭代共享的 failover 状态

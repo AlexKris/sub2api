@@ -1,10 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -261,6 +265,217 @@ func stripOpenAIInvalidEncryptedContentRaw(payload []byte, invalid map[string]st
 	return rebuilt, stripped, nil
 }
 
+const (
+	openAIEncryptedContentOwnerMaxEntries = 8192
+	openAIEncryptedContentOwnerTTL        = 6 * time.Hour
+)
+
+var encryptedContentNeedle = []byte("encrypted_content")
+
+type openAIEncryptedContentOwnerEntry struct {
+	accountID int64
+	expiresAt time.Time
+}
+
+type openAIEncryptedContentOwnerStore struct {
+	mu      sync.RWMutex
+	owners  map[string]openAIEncryptedContentOwnerEntry
+	nowFunc func() time.Time
+}
+
+var defaultOpenAIEncryptedContentOwners = newOpenAIEncryptedContentOwnerStore()
+
+func newOpenAIEncryptedContentOwnerStore() *openAIEncryptedContentOwnerStore {
+	return &openAIEncryptedContentOwnerStore{
+		owners:  make(map[string]openAIEncryptedContentOwnerEntry),
+		nowFunc: time.Now,
+	}
+}
+
+func (st *openAIEncryptedContentOwnerStore) record(digest string, accountID int64, ttl time.Duration) {
+	if st == nil || digest == "" || accountID <= 0 {
+		return
+	}
+	if ttl <= 0 {
+		ttl = openAIEncryptedContentOwnerTTL
+	}
+	now := st.nowFunc()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if len(st.owners) >= openAIEncryptedContentOwnerMaxEntries {
+		for k, v := range st.owners {
+			if now.After(v.expiresAt) {
+				delete(st.owners, k)
+			}
+		}
+		if len(st.owners) >= openAIEncryptedContentOwnerMaxEntries {
+			// Evict ~10% to keep writes bounded without scanning on every insert.
+			evict := openAIEncryptedContentOwnerMaxEntries / 10
+			for k := range st.owners {
+				delete(st.owners, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+	}
+	st.owners[digest] = openAIEncryptedContentOwnerEntry{
+		accountID: accountID,
+		expiresAt: now.Add(ttl),
+	}
+}
+
+func (st *openAIEncryptedContentOwnerStore) ownerOf(digest string) (int64, bool) {
+	if st == nil || digest == "" {
+		return 0, false
+	}
+	now := st.nowFunc()
+	st.mu.RLock()
+	entry, ok := st.owners[digest]
+	st.mu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return 0, false
+	}
+	return entry.accountID, true
+}
+
+// recordOpenAIEncryptedContentOwnersFromEvent records which account sealed each
+// reasoning/compaction encrypted_content item emitted in an upstream event.
+func recordOpenAIEncryptedContentOwnersFromEvent(account *Account, eventType string, payload []byte) {
+	if account == nil || account.ID <= 0 || len(payload) == 0 || !bytes.Contains(payload, encryptedContentNeedle) {
+		return
+	}
+	switch strings.TrimSpace(eventType) {
+	case "response.output_item.done", "response.completed", "response.done":
+	default:
+		return
+	}
+	body := openAIWSPayloadStringView(payload)
+	recordItem := func(item gjson.Result) {
+		if !openAIEncryptedLineageItemType(item.Get("type").String()) {
+			return
+		}
+		enc := item.Get("encrypted_content")
+		if enc.Type == gjson.String && enc.String() != "" {
+			defaultOpenAIEncryptedContentOwners.record(openAIEncryptedContentDigest(enc.String()), account.ID, openAIEncryptedContentOwnerTTL)
+		}
+	}
+	if strings.TrimSpace(eventType) == "response.output_item.done" {
+		recordItem(gjson.Get(body, "item"))
+		return
+	}
+	output := gjson.Get(body, "response.output")
+	if output.IsArray() {
+		output.ForEach(func(_, item gjson.Result) bool {
+			recordItem(item)
+			return true
+		})
+	}
+}
+
+func openAIWSAccountLineageSessionHash(sessionHash string, accountID int64) string {
+	sessionHash = strings.TrimSpace(sessionHash)
+	if sessionHash == "" {
+		return ""
+	}
+	if accountID <= 0 {
+		return sessionHash
+	}
+	return sessionHash + "|acct:" + strconv.FormatInt(accountID, 10)
+}
+
+// partitionForeignEncryptedContentDigests splits encrypted_content digests in
+// payload into those NOT owned by accountID (foreign or unknown) and reports
+// whether payload also contains at least one seal known to belong to accountID.
+func partitionForeignEncryptedContentDigests(payload []byte, accountID int64) (foreign map[string]struct{}, foreignList []string, hasOwn bool) {
+	digests := collectOpenAIEncryptedContentDigestsRaw(payload)
+	if len(digests) == 0 || accountID <= 0 {
+		return nil, nil, false
+	}
+	foreign = make(map[string]struct{}, len(digests))
+	for _, digest := range digests {
+		if ownerID, ok := defaultOpenAIEncryptedContentOwners.ownerOf(digest); ok && ownerID == accountID {
+			hasOwn = true
+			continue
+		}
+		if _, dup := foreign[digest]; !dup {
+			foreign[digest] = struct{}{}
+			foreignList = append(foreignList, digest)
+		}
+	}
+	return foreign, foreignList, hasOwn
+}
+
+// collectKnownForeignEncryptedContentDigests returns only encrypted_content
+// digests in payload that are KNOWN to have been sealed by a different account
+// (ownerID != accountID). Unknown digests are left intact.
+func collectKnownForeignEncryptedContentDigests(payload []byte, accountID int64) map[string]struct{} {
+	if accountID <= 0 || len(payload) == 0 || !bytes.Contains(payload, encryptedContentNeedle) {
+		return nil
+	}
+	digests := collectOpenAIEncryptedContentDigestsRaw(payload)
+	if len(digests) == 0 {
+		return nil
+	}
+	var foreign map[string]struct{}
+	for _, digest := range digests {
+		if ownerID, ok := defaultOpenAIEncryptedContentOwners.ownerOf(digest); ok && ownerID != accountID {
+			if foreign == nil {
+				foreign = make(map[string]struct{}, len(digests))
+			}
+			foreign[digest] = struct{}{}
+		}
+	}
+	return foreign
+}
+
+// markOpenAIWSInvalidEncryptedContentLineageForAccount records digests rejected
+// by a specific account so returning to the original sealing account preserves
+// that account's own seals and prompt cache.
+func (s *OpenAIGatewayService) markOpenAIWSInvalidEncryptedContentLineageForAccount(groupID int64, sessionHash string, accountID int64, digests []string) {
+	if s == nil || len(digests) == 0 || strings.TrimSpace(sessionHash) == "" {
+		return
+	}
+	stateStore := s.getOpenAIWSStateStore()
+	if stateStore == nil {
+		return
+	}
+	stateStore.MarkSessionInvalidEncryptedContent(
+		groupID,
+		openAIWSAccountLineageSessionHash(sessionHash, accountID),
+		digests,
+		s.openAIWSSessionStickyTTL(),
+	)
+}
+
+// sessionInvalidEncryptedContentDigestsForAccount returns digests previously
+// rejected by accountID (plus any legacy account-agnostic entries if present).
+func (s *OpenAIGatewayService) sessionInvalidEncryptedContentDigestsForAccount(groupID int64, sessionHash string, accountID int64) map[string]struct{} {
+	if s == nil || strings.TrimSpace(sessionHash) == "" {
+		return nil
+	}
+	stateStore := s.getOpenAIWSStateStore()
+	if stateStore == nil || !stateStore.HasAnySessionInvalidEncryptedContent() {
+		return nil
+	}
+	var merged map[string]struct{}
+	if accountID > 0 {
+		if perAcct := stateStore.GetSessionInvalidEncryptedContentDigests(groupID, openAIWSAccountLineageSessionHash(sessionHash, accountID)); len(perAcct) > 0 {
+			merged = perAcct
+		}
+	}
+	if global := stateStore.GetSessionInvalidEncryptedContentDigests(groupID, sessionHash); len(global) > 0 {
+		if merged == nil {
+			return global
+		}
+		for k := range global {
+			merged[k] = struct{}{}
+		}
+	}
+	return merged
+}
+
 // markOpenAIWSInvalidEncryptedContentLineage 把本次被上游拒绝的密文摘要写入
 // 会话 lineage。digests 须在剥离前收集。
 func (s *OpenAIGatewayService) markOpenAIWSInvalidEncryptedContentLineage(groupID int64, sessionHash string, digests []string) {
@@ -311,9 +526,13 @@ func (s *OpenAIGatewayService) markOpenAIWSInvalidEncryptedContentLineageFromPay
 	if len(digests) == 0 {
 		return
 	}
-	s.markOpenAIWSInvalidEncryptedContentLineage(
+	if foreign, foreignList, hasOwn := partitionForeignEncryptedContentDigests(payload, accountID); hasOwn && len(foreign) > 0 {
+		digests = foreignList
+	}
+	s.markOpenAIWSInvalidEncryptedContentLineageForAccount(
 		getOpenAIGroupIDFromContext(c),
 		s.openAIWSLineageSessionHashFromContext(c, payload),
+		accountID,
 		digests,
 	)
 	logOpenAIWSModeInfo("%s account_id=%d turn=%d digests=%d", logKey, accountID, turn, len(digests))

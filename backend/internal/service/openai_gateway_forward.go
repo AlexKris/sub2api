@@ -564,6 +564,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                          isCodexCLI,
 				IsCompact:                           isCompactRequest,
+				PreserveToolCallIDs:                 true,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
 			})
@@ -795,18 +796,41 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	lineageGroupID := getOpenAIGroupIDFromContext(c)
 	lineageEntryBody := body
 	lineageSessionHash := ""
+	var preStripDigests map[string]struct{}
 	if stateStore := s.getOpenAIWSStateStore(); stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
 		lineageSessionHash = s.GenerateSessionHash(c, body)
-		if invalidDigests := stateStore.GetSessionInvalidEncryptedContentDigests(lineageGroupID, lineageSessionHash); len(invalidDigests) > 0 {
-			strippedBody, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
-				body, invalidDigests, "invalid_encrypted_lineage_strip", account.ID, 0,
-			)
-			if strippedCount > 0 {
-				body = strippedBody
-				requestView = newOpenAIRequestView(body)
-				reqBody = nil
+		preStripDigests = s.sessionInvalidEncryptedContentDigestsForAccount(lineageGroupID, lineageSessionHash, account.ID)
+	}
+	if account.UsesOpenAICodexProtocol() {
+		if knownForeign := collectKnownForeignEncryptedContentDigests(body, account.ID); len(knownForeign) > 0 {
+			if preStripDigests == nil {
+				preStripDigests = knownForeign
+			} else {
+				merged := make(map[string]struct{}, len(preStripDigests)+len(knownForeign))
+				for k := range preStripDigests {
+					merged[k] = struct{}{}
+				}
+				for k := range knownForeign {
+					merged[k] = struct{}{}
+				}
+				preStripDigests = merged
 			}
 		}
+	}
+	if len(preStripDigests) > 0 {
+		strippedBody, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
+			body, preStripDigests, "invalid_encrypted_lineage_strip", account.ID, 0,
+		)
+		if strippedCount > 0 {
+			body = strippedBody
+			requestView = newOpenAIRequestView(body)
+			reqBody = nil
+		}
+	}
+	if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
+		body = fittedBody
+		requestView = newOpenAIRequestView(body)
+		reqBody = nil
 	}
 	imageBillingModel := ""
 	imageSizeTier := ""
@@ -858,6 +882,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		wsLastFailureReason := ""
 		agentTaskRecoveryTried := false
 		wsPrevResponseRecoveryTried := false
+		wsInvalidEncryptedContentForeignOnlyTried := false
 		wsInvalidEncryptedContentRecoveryTried := false
 		recoverPrevResponseNotFound := func(attempt int) bool {
 			if wsPrevResponseRecoveryTried {
@@ -895,9 +920,39 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if wsInvalidEncryptedContentRecoveryTried {
 				return false
 			}
-			// 写入 lineage 后，同一失效密文在后续 turn 进场时被预剥离，不再重复
-			// 触发上游拒绝与重连。摘要取自进场形态的 body（密文项只可能来自
-			// 客户端进场请求，重复摘要幂等）。
+			// First try stripping only seals NOT owned by account.ID so returning to
+			// an account keeps its own sealed reasoning and prompt cache intact.
+			if !wsInvalidEncryptedContentForeignOnlyTried {
+				if foreignSet, foreignList, hasOwn := partitionForeignEncryptedContentDigests(lineageEntryBody, account.ID); hasOwn && len(foreignSet) > 0 {
+					wsInvalidEncryptedContentForeignOnlyTried = true
+					rawWS, marshalErr := marshalOpenAIUpstreamJSON(wsReqBody)
+					if marshalErr == nil {
+						strippedRaw, strippedCount, stripErr := stripOpenAIInvalidEncryptedContentRaw(rawWS, foreignSet)
+						if stripErr == nil && strippedCount > 0 {
+							var strippedMap map[string]any
+							if decodeOpenAIJSONUseNumber(strippedRaw, &strippedMap) == nil && strippedMap != nil {
+								wsReqBody = strippedMap
+								if lineageSessionHash == "" {
+									lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
+								}
+								s.markOpenAIWSInvalidEncryptedContentLineageForAccount(lineageGroupID, lineageSessionHash, account.ID, foreignList)
+								previousResponseID := openAIWSPayloadString(wsReqBody, "previous_response_id")
+								hasFunctionCallOutput := HasFunctionCallOutput(wsReqBody)
+								if previousResponseID != "" && !hasFunctionCallOutput {
+									delete(wsReqBody, "previous_response_id")
+								}
+								logOpenAIWSModeInfo(
+									"reconnect_invalid_encrypted_content_recovery account_id=%d attempt=%d action=drop_foreign_encrypted_reasoning_items stripped=%d",
+									account.ID,
+									attempt,
+									strippedCount,
+								)
+								return true
+							}
+						}
+					}
+				}
+			}
 			invalidDigests := collectOpenAIEncryptedContentDigestsRaw(lineageEntryBody)
 			removedReasoningItems := trimOpenAIEncryptedReasoningItems(wsReqBody)
 			if !removedReasoningItems {
@@ -912,7 +967,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				if lineageSessionHash == "" {
 					lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
 				}
-				s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, invalidDigests)
+				s.markOpenAIWSInvalidEncryptedContentLineageForAccount(lineageGroupID, lineageSessionHash, account.ID, invalidDigests)
 			}
 			previousResponseID := openAIWSPayloadString(wsReqBody, "previous_response_id")
 			hasFunctionCallOutput := HasFunctionCallOutput(wsReqBody)
@@ -964,6 +1019,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			var taskRecoveredErr *agentIdentityTaskRecoveredError
 			if errors.As(wsErr, &taskRecoveredErr) {
 				continue
+			}
+			// Account-level failovers (e.g. pre-output server_is_overloaded / 429) must
+			// exit immediately so the outer handler switches accounts without delay.
+			var wsFailoverErr *UpstreamFailoverError
+			if errors.As(wsErr, &wsFailoverErr) {
+				break
 			}
 
 			reason, retryable := classifyOpenAIWSReconnectReason(wsErr)
@@ -1066,6 +1127,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return wsResult, nil
 		}
+		var wsFailoverErr *UpstreamFailoverError
+		if errors.As(wsErr, &wsFailoverErr) {
+			return nil, wsErr
+		}
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
 		return nil, wsErr
 	}
@@ -1082,6 +1147,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
 	}
 
+	httpInvalidEncryptedContentForeignOnlyTried := false
 	httpInvalidEncryptedContentRetryTried := false
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
@@ -1188,6 +1254,25 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					strings.Contains(upstreamMsg, "could not be verified") &&
 					strings.Contains(upstreamMsg, "could not be decrypted or parsed"))
 			if !httpInvalidEncryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
+				// First try stripping only foreign seals so account.ID preserves its own
+				// sealed reasoning and prompt cache prefix.
+				if !httpInvalidEncryptedContentForeignOnlyTried {
+					if foreignSet, foreignList, hasOwn := partitionForeignEncryptedContentDigests(body, account.ID); hasOwn && len(foreignSet) > 0 {
+						httpInvalidEncryptedContentForeignOnlyTried = true
+						if strippedBody, strippedCount, stripErr := stripOpenAIInvalidEncryptedContentRaw(body, foreignSet); stripErr == nil && strippedCount > 0 {
+							body = strippedBody
+							requestView = newOpenAIRequestView(body)
+							reqBody = nil
+							if lineageSessionHash == "" {
+								lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
+							}
+							s.markOpenAIWSInvalidEncryptedContentLineageForAccount(lineageGroupID, lineageSessionHash, account.ID, foreignList)
+							rejectedFieldRetryState.remember(body)
+							logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request after stripping %d foreign encrypted reasoning items (account: %s)", strippedCount, account.Name)
+							continue
+						}
+					}
+				}
 				decoded, decodeErr := ensureReqBody()
 				if decodeErr != nil {
 					return nil, decodeErr
@@ -1203,7 +1288,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						if lineageSessionHash == "" {
 							lineageSessionHash = s.GenerateSessionHash(c, lineageEntryBody)
 						}
-						s.markOpenAIWSInvalidEncryptedContentLineage(lineageGroupID, lineageSessionHash, invalidDigests)
+						s.markOpenAIWSInvalidEncryptedContentLineageForAccount(lineageGroupID, lineageSessionHash, account.ID, invalidDigests)
 					}
 					httpInvalidEncryptedContentRetryTried = true
 					rejectedFieldRetryState.remember(body)
@@ -1562,8 +1647,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		}
 	}
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
-	// 剥离后再出站——异账号 blob 与本账号的（指纹收敛后）出站身份自相矛盾。
-	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+	// 剥离后再出站；若缺失或剥离后同账号同回合命中服务端缓存，则自动补注。
+	s.resolveOpenAICodexTurnStateForAccount(c, account, req.Header, body)
 	if account.UsesOpenAICodexProtocol() {
 		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c) || isOpenAICompatMessagesBridgeBody(body)
 		// 清除客户端透传的 session 头，后续用隔离后的值重新设置，防止跨用户会话碰撞。

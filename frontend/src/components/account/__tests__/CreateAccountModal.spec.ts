@@ -515,7 +515,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     )
   })
 
-  it('sends Codex request compression only after the toggle is enabled', async () => {
+  it('defaults Codex request compression on and sends false when disabled', async () => {
     const untouched = await openCodexImportStep()
     await untouched.get('[data-testid="import-codex-session"]').trigger('click')
     await flushPromises()
@@ -526,13 +526,15 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     importCodexSessionMock.mockClear()
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')
-    await wrapper.get('[data-testid="create-codex-request-compression-toggle"]').trigger('click')
+    const toggle = wrapper.get('[data-testid="create-codex-request-compression-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
     await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex import')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
     await flushPromises()
 
-    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(true)
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_request_compression).toBe(false)
   })
 
   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {

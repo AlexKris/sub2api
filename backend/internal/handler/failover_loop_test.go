@@ -4,11 +4,13 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -1162,5 +1164,98 @@ func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T
 			StatusCode: http.StatusTooManyRequests, RetryableOnSameAccount: true, SameAccountRetryDeadline: time.Now().Add(time.Minute),
 		}
 		require.True(t, wsSameAccountRetryAllowed(account, rateLimit, 0))
+	})
+}
+
+func TestRetryTransientCapacityPoolPass(t *testing.T) {
+	transientErr := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true}
+	hardErr := &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, RequestScopedTransient: false}
+
+	require.Equal(t, maxTransientCapacitySwitches, effectiveMaxAccountSwitches(10, transientErr))
+	require.Equal(t, 10, effectiveMaxAccountSwitches(10, hardErr))
+	require.Equal(t, 40, effectiveMaxAccountSwitches(40, transientErr))
+
+	require.Equal(t, 300*time.Millisecond, transientCapacityPoolPassDelayFor(0))
+	require.Equal(t, 600*time.Millisecond, transientCapacityPoolPassDelayFor(1))
+	require.Equal(t, 1000*time.Millisecond, transientCapacityPoolPassDelayFor(2))
+	require.Equal(t, 1000*time.Millisecond, transientCapacityPoolPassDelayFor(5))
+
+	failed := map[int64]struct{}{1: {}, 2: {}, 99: {}}
+	transient := map[int64]struct{}{1: {}, 2: {}}
+	passCount := 0
+
+	retryPass, canceled := retryTransientCapacityPoolPass(context.Background(), failed, transient, transientErr, 7, 10, &passCount)
+	require.True(t, retryPass)
+	require.False(t, canceled)
+	require.Equal(t, 1, passCount)
+	require.Empty(t, transient)
+	require.Equal(t, map[int64]struct{}{99: {}}, failed, "permanent exclusions must remain intact")
+
+	retryPass, canceled = retryTransientCapacityPoolPass(context.Background(), map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, maxTransientCapacitySwitches+1, 10, &passCount)
+	require.False(t, retryPass)
+	require.False(t, canceled)
+	require.Equal(t, 1, passCount)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	retryPass, canceled = retryTransientCapacityPoolPass(canceledCtx, map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, 14, 10, &passCount)
+	require.False(t, retryPass)
+	require.True(t, canceled)
+}
+
+func TestCapacityShedFailoverExhaustedPreservesServerIsOverloaded(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	capacityErr := &service.UpstreamFailoverError{
+		StatusCode:             http.StatusServiceUnavailable,
+		RequestScopedTransient: true,
+		ClientStatusCode:       http.StatusServiceUnavailable,
+		ClientMessage:          "Our servers are currently overloaded. Please try again later.",
+		ResponseBody:           []byte(`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`),
+	}
+
+	t.Run("http_responses_exhausted_returns_server_is_overloaded", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+		h := &OpenAIGatewayHandler{}
+		h.handleFailoverExhausted(c, capacityErr, false)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Contains(t, rec.Body.String(), `"code":"server_is_overloaded"`)
+		require.NotContains(t, rec.Body.String(), `"server_error"`)
+		require.Empty(t, rec.Header().Get("Retry-After"))
+	})
+
+	t.Run("ws_exhausted_writes_server_is_overloaded_error_frame", func(t *testing.T) {
+		done := make(chan struct{})
+		wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			conn, err := coderws.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = r.Clone(r.Context())
+			closeOpenAIWSFailoverExhausted(c, conn, capacityErr)
+		}))
+		defer wsServer.Close()
+
+		dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+		clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+		cancelDial()
+		require.NoError(t, err)
+		defer func() { _ = clientConn.CloseNow() }()
+
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+		_, frame, readErr := clientConn.Read(readCtx)
+		cancelRead()
+		require.NoError(t, readErr)
+		require.Contains(t, string(frame), `"code":"server_is_overloaded"`)
+		require.Contains(t, string(frame), "overloaded")
+		<-done
 	})
 }

@@ -1381,6 +1381,9 @@ type GatewayOpenAIWSConfig struct {
 	MaxIngressConnectionsPerAPIKey int `mapstructure:"max_ingress_connections_per_api_key"`
 	// Enabled: 全局总开关（默认 true）
 	Enabled bool `mapstructure:"enabled"`
+	// HTTPAutoUpgradeEnabled: 是否将 Codex OAuth 的流式 HTTP /responses 自动升级到
+	// 上游 WebSocket 增量传输，并在 1009/建连异常/首字前失败时无缝回退 HTTP（默认 true）。
+	HTTPAutoUpgradeEnabled bool `mapstructure:"http_auto_upgrade_enabled"`
 	// OAuthEnabled: 是否允许 OpenAI OAuth 账号使用 WS
 	OAuthEnabled bool `mapstructure:"oauth_enabled"`
 	// APIKeyEnabled: 是否允许 OpenAI API Key 账号使用 WS
@@ -2577,6 +2580,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.live.max_session_duration_seconds", 3600)
 	// OpenAI Responses WebSocket（默认开启；可通过 force_http 紧急回滚）
 	viper.SetDefault("gateway.openai_ws.enabled", true)
+	viper.SetDefault("gateway.openai_ws.http_auto_upgrade_enabled", true)
 	viper.SetDefault("gateway.openai_ws.mode_router_v2_enabled", false)
 	viper.SetDefault("gateway.openai_ws.ingress_mode_default", "ctx_pool")
 	viper.SetDefault("gateway.openai_ws.client_first_message_timeout_seconds", DefaultOpenAIWSClientFirstMessageTimeoutSeconds)

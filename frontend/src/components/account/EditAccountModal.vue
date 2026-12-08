@@ -4262,7 +4262,7 @@ const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
-const codexRequestCompressionEnabled = ref(false)
+const codexRequestCompressionEnabled = ref(true)
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
@@ -4784,7 +4784,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
   codexCLIOnlyAppServerEnabled.value = false
-  codexRequestCompressionEnabled.value = false
+  codexRequestCompressionEnabled.value = true
   codexFingerprintMode.value = 'off'
   codexImageToolMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
@@ -4837,7 +4837,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       codexCLIOnlyEnabled.value = extra?.codex_cli_only === true
       codexCLIOnlyAppServerEnabled.value =
         extra?.codex_cli_only_allow_app_server === true
-      codexRequestCompressionEnabled.value = extra?.codex_request_compression === true
+      codexRequestCompressionEnabled.value = extra?.codex_request_compression !== false
     }
     if (newAccount.type === 'oauth') {
       const fpMode = extra?.codex_fingerprint_mode as string | undefined
@@ -6374,7 +6374,7 @@ const handleSubmit = async () => {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
-      const hadCodexRequestCompression = currentExtra.codex_request_compression === true
+      const hadExplicitCodexRequestCompression = currentExtra.codex_request_compression !== undefined
       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
         newExtra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
@@ -6490,12 +6490,14 @@ const handleSubmit = async () => {
           delete newExtra.codex_cli_only_allow_app_server
         }
         if (codexRequestCompressionEnabled.value) {
-          newExtra.codex_request_compression = true
-        } else if (hadCodexRequestCompression) {
-          // Write false explicitly so the stored value is cleared.
-          newExtra.codex_request_compression = false
+          if (hadExplicitCodexRequestCompression) {
+            newExtra.codex_request_compression = true
+          } else {
+            delete newExtra.codex_request_compression
+          }
         } else {
-          delete newExtra.codex_request_compression
+          // Default is enabled on backend; write false explicitly to opt out.
+          newExtra.codex_request_compression = false
         }
       }
 

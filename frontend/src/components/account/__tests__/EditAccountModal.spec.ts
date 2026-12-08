@@ -1072,10 +1072,10 @@ describe('EditAccountModal', () => {
     )
   })
 
-  it('loads the Codex request compression toggle and writes false when it is cleared', async () => {
+  it('defaults the Codex request compression toggle on and writes false when cleared', async () => {
     const account = buildAccount()
     account.type = 'oauth'
-    account.extra = { codex_request_compression: true }
+    account.extra = {}
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
@@ -1092,9 +1092,10 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.codex_request_compression).toBe(false)
   })
 
-  it('submits the Codex request compression toggle when switched on', async () => {
+  it('re-enables Codex request compression when previously disabled', async () => {
     const account = buildAccount()
     account.type = 'oauth'
+    account.extra = { codex_request_compression: false }
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
