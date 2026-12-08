@@ -145,7 +145,11 @@ func (c *codexImageFitCache) evictExpired() {
 	now := c.nowFunc()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for back := c.order.Back(); back != nil && now.Sub(back.Value.(*codexImageCacheItem).used) > codexImageCacheIdleTTL; back = c.order.Back() {
+	for back := c.order.Back(); back != nil; back = c.order.Back() {
+		it, ok := back.Value.(*codexImageCacheItem)
+		if ok && now.Sub(it.used) <= codexImageCacheIdleTTL {
+			break
+		}
 		c.dropLocked(back)
 	}
 }
@@ -161,7 +165,11 @@ func (c *codexImageFitCache) get(k [32]byte) (codexImageFitEntry, bool) {
 	if !ok {
 		return codexImageFitEntry{}, false
 	}
-	it := el.Value.(*codexImageCacheItem)
+	it, ok := el.Value.(*codexImageCacheItem)
+	if !ok {
+		c.dropLocked(el)
+		return codexImageFitEntry{}, false
+	}
 	if now.Sub(it.used) > codexImageCacheIdleTTL {
 		c.dropLocked(el)
 		return codexImageFitEntry{}, false
@@ -189,20 +197,12 @@ func (c *codexImageFitCache) put(k [32]byte, e codexImageFitEntry) {
 }
 
 func (c *codexImageFitCache) dropLocked(el *list.Element) {
-	it := c.order.Remove(el).(*codexImageCacheItem)
-	delete(c.items, it.key)
-	c.bytes -= len(it.e.data)
-}
-
-func (c *codexImageFitCache) reset() {
-	if c == nil {
+	it, ok := c.order.Remove(el).(*codexImageCacheItem)
+	if !ok {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	clear(c.items)
-	c.order.Init()
-	c.bytes = 0
+	delete(c.items, it.key)
+	c.bytes -= len(it.e.data)
 }
 
 // fitOpenAICodexInlineImages downscales oversized inline data-URL input_image
@@ -232,17 +232,17 @@ func fitOpenAICodexInlineImages(account *Account, body []byte) ([]byte, bool) {
 		if resizedCount == 0 {
 			out.Grow(len(body))
 		}
-		out.Write(body[last:j.at])
-		out.WriteByte('"')
-		out.WriteString(j.with)
-		out.WriteByte('"')
+		_, _ = out.Write(body[last:j.at])
+		_ = out.WriteByte('"')
+		_, _ = out.WriteString(j.with)
+		_ = out.WriteByte('"')
 		last = j.end
 		resizedCount++
 	}
 	if resizedCount == 0 {
 		return body, false
 	}
-	out.Write(body[last:])
+	_, _ = out.Write(body[last:])
 	result := out.Bytes()
 	saved := len(body) - len(result)
 	logger.LegacyPrintf(
@@ -319,8 +319,8 @@ func codexImageFitKey(url string, l codexImageLimits) [32]byte {
 	var n [16]byte
 	binary.LittleEndian.PutUint64(n[:8], uint64(l.side))
 	binary.LittleEndian.PutUint64(n[8:], uint64(l.patches))
-	h.Write(n[:])
-	h.Write(unsafe.Slice(unsafe.StringData(url), len(url)))
+	_, _ = h.Write(n[:])
+	_, _ = h.Write(unsafe.Slice(unsafe.StringData(url), len(url)))
 	var k [32]byte
 	h.Sum(k[:0])
 	return k

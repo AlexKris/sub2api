@@ -552,7 +552,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						if attemptResponseHeaders == nil {
 							attemptResponseHeaders = http.Header{}
 						}
-						attemptResponseHeaders.Set(http.CanonicalHeaderKey(openAICodexTurnStateHeader), metaTurnState)
+						attemptResponseHeaders.Set(openAICodexTurnStateHeader, metaTurnState)
 					} else {
 						s.recordOpenAICodexTurnState(c, account, metaTurnState, nil)
 					}

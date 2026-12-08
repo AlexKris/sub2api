@@ -35,14 +35,19 @@ const (
 
 type openAISkipCodexWSTransportCtxKey struct{}
 
-func withOpenAISkipCodexWSTransport(ctx context.Context) context.Context {
+// WithOpenAISkipCodexWSTransport bypasses transparent HTTP->WS auto-upgrade
+// for the request so failover retries reuse warm HTTP/2 connections instead of
+// paying a cold WebSocket handshake per attempt.
+func WithOpenAISkipCodexWSTransport(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, openAISkipCodexWSTransportCtxKey{}, true)
 }
 
-func isOpenAISkipCodexWSTransport(ctx context.Context) bool {
+// IsOpenAISkipCodexWSTransport reports whether ctx bypasses transparent
+// HTTP->WS auto-upgrade.
+func IsOpenAISkipCodexWSTransport(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
@@ -204,7 +209,7 @@ func (s *OpenAIGatewayService) tryOpenAICodexWSTransport(
 	if !s.openAIWSHTTPAutoUpgradeEnabled() || !account.UsesOpenAICodexProtocol() {
 		return nil, false, nil
 	}
-	if req.Method != http.MethodPost || req.Body == nil || isOpenAISkipCodexWSTransport(req.Context()) {
+	if req.Method != http.MethodPost || req.Body == nil || IsOpenAISkipCodexWSTransport(req.Context()) {
 		return nil, false, nil
 	}
 	if s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
@@ -1058,10 +1063,10 @@ func computeCodexWSTurnShape(body []byte) (*codexWSTurnShape, bool) {
 		if err != nil {
 			return nil, false
 		}
-		h.Write([]byte(k))
-		h.Write([]byte{0})
-		h.Write(encoded)
-		h.Write([]byte{0})
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(encoded)
+		_, _ = h.Write([]byte{0})
 	}
 	var fieldsHash [32]byte
 	copy(fieldsHash[:], h.Sum(nil))

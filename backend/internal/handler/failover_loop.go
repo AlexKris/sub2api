@@ -220,36 +220,83 @@ func transientCapacityPoolPassDelayFor(passIndex int) time.Duration {
 	return transientCapacityPoolPassDelays[passIndex]
 }
 
-// retryTransientCapacityPoolPass clears only transient capacity-shed exclusions once
-// every candidate account in the pool has been tried, allowing remaining switch budget
-// to run additional fast passes without overriding permanent exclusions (e.g. profit veto).
-func retryTransientCapacityPoolPass(
+// transientCapacityPassState tracks per-request transient capacity-shed
+// exclusions across pool passes. When resetting exclusions between passes with
+// more than one failed account, it temporarily keeps the most recently failed
+// account excluded for one selection so sticky sessions rotate away from the
+// account that just returned 503 milliseconds ago, then releases it immediately
+// once another account is picked (or immediately falls back to it if no other
+// account is schedulable).
+type transientCapacityPassState struct {
+	failedIDs       map[int64]struct{}
+	passCount       int
+	lastFailedID    int64
+	deferredClearID int64
+}
+
+func (s *transientCapacityPassState) RecordFailure(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	if s.failedIDs == nil {
+		s.failedIDs = make(map[int64]struct{})
+	}
+	s.failedIDs[accountID] = struct{}{}
+	s.lastFailedID = accountID
+}
+
+// ReleaseDeferred removes the deferred pass-boundary exclusion from
+// failedAccountIDs. It returns true when an exclusion was released.
+func (s *transientCapacityPassState) ReleaseDeferred(failedAccountIDs map[int64]struct{}) bool {
+	if s.deferredClearID <= 0 {
+		return false
+	}
+	delete(failedAccountIDs, s.deferredClearID)
+	s.deferredClearID = 0
+	return true
+}
+
+func (s *transientCapacityPassState) Reset() {
+	s.passCount = 0
+	clear(s.failedIDs)
+	s.lastFailedID = 0
+	s.deferredClearID = 0
+}
+
+// RetryPoolPass clears only transient capacity-shed exclusions once every
+// candidate account in the pool has been tried, allowing remaining switch
+// budget to run additional fast passes without overriding permanent exclusions
+// (e.g. profit veto).
+func (s *transientCapacityPassState) RetryPoolPass(
 	ctx context.Context,
 	failedAccountIDs map[int64]struct{},
-	transientCapacityFailedIDs map[int64]struct{},
 	lastFailoverErr *service.UpstreamFailoverError,
 	switchCount int,
 	baseMaxAccountSwitches int,
-	passCount *int,
 ) (shouldContinue bool, canceled bool) {
 	effectiveMax := effectiveMaxAccountSwitches(baseMaxAccountSwitches, lastFailoverErr)
-	if len(transientCapacityFailedIDs) == 0 || lastFailoverErr == nil || !lastFailoverErr.RequestScopedTransient || switchCount > effectiveMax {
+	if len(s.failedIDs) == 0 || lastFailoverErr == nil || !lastFailoverErr.RequestScopedTransient || switchCount > effectiveMax {
 		return false, false
 	}
-	passIndex := 0
-	if passCount != nil {
-		passIndex = *passCount
-	}
-	if !sleepWithContext(ctx, transientCapacityPoolPassDelayFor(passIndex)) {
+	if !sleepWithContext(ctx, transientCapacityPoolPassDelayFor(s.passCount)) {
 		return false, true
 	}
-	if passCount != nil {
-		*passCount++
+	s.passCount++
+	deferID := int64(0)
+	if len(s.failedIDs) > 1 && s.lastFailedID > 0 {
+		if _, ok := s.failedIDs[s.lastFailedID]; ok {
+			deferID = s.lastFailedID
+		}
 	}
-	for id := range transientCapacityFailedIDs {
+	for id := range s.failedIDs {
+		if id == deferID {
+			continue
+		}
 		delete(failedAccountIDs, id)
 	}
-	clear(transientCapacityFailedIDs)
+	clear(s.failedIDs)
+	s.lastFailedID = 0
+	s.deferredClearID = deferID
 	return true, false
 }
 

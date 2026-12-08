@@ -401,13 +401,12 @@ func (s *OpenAIGatewayService) relayOpenAICodexTurnState(c *gin.Context, account
 	if c == nil || c.Writer == nil {
 		return
 	}
-	canonical := http.CanonicalHeaderKey(openAICodexTurnStateHeader)
 	state := extractOpenAICodexTurnState(upstream)
 	if state == "" {
-		c.Writer.Header().Del(canonical)
+		c.Writer.Header().Del(openAICodexTurnStateHeader)
 		return
 	}
-	c.Writer.Header().Set(canonical, state)
+	c.Writer.Header().Set(openAICodexTurnStateHeader, state)
 	s.recordOpenAICodexTurnState(c, account, state, nil)
 }
 
@@ -420,18 +419,17 @@ func stageOpenAICodexTurnState(dst *http.Header, upstream http.Header) {
 	if dst == nil {
 		return
 	}
-	canonical := http.CanonicalHeaderKey(openAICodexTurnStateHeader)
 	state := extractOpenAICodexTurnState(upstream)
 	if state == "" {
 		if *dst != nil {
-			dst.Del(canonical)
+			dst.Del(openAICodexTurnStateHeader)
 		}
 		return
 	}
 	if *dst == nil {
 		*dst = http.Header{}
 	}
-	dst.Set(canonical, state)
+	dst.Set(openAICodexTurnStateHeader, state)
 }
 
 // noteStagedOpenAICodexTurnStateCommitted 在暂存响应头真正写入下游时记录
@@ -535,7 +533,7 @@ func (s *OpenAIGatewayService) resolveOpenAICodexTurnStateForAccount(
 		}
 		if cached, hit := cache.lookupTurn(account.ID, coords.threadID, coords.turnID); hit {
 			if h != nil {
-				h.Set(http.CanonicalHeaderKey(openAICodexTurnStateHeader), cached)
+				h.Set(openAICodexTurnStateHeader, cached)
 			}
 			logOpenAIWSModeInfo("codex_turn_state account_id=%d source=cache_injected state_len=%d", account.ID, len(cached))
 			return cached, "cache_injected"
@@ -546,7 +544,7 @@ func (s *OpenAIGatewayService) resolveOpenAICodexTurnStateForAccount(
 
 	if cached, hit := cache.lookupTurn(account.ID, coords.threadID, coords.turnID); hit {
 		if h != nil {
-			h.Set(http.CanonicalHeaderKey(openAICodexTurnStateHeader), cached)
+			h.Set(openAICodexTurnStateHeader, cached)
 		}
 		logOpenAIWSModeInfo("codex_turn_state account_id=%d source=cache_injected state_len=%d", account.ID, len(cached))
 		return cached, "cache_injected"

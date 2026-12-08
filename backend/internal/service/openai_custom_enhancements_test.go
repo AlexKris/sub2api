@@ -1477,3 +1477,78 @@ func (c *codexWSPrematureCloseConn) ReadMessage(context.Context) ([]byte, error)
 	}
 	return nil, c.closeErr
 }
+
+func TestCodexWSTransport_SkipContextBypassesDialEvenAfterDetach(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	var dialCount atomic.Int32
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			dialCount.Add(1)
+			return &openAIWSTooBigReadConn{}
+		},
+	}
+	defer wsTransport.Close()
+
+	var httpCalls atomic.Int32
+	httpUpstream := &customHTTPUpstreamStub{
+		doFunc: func(req *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			require.True(t, IsOpenAISkipCodexWSTransport(req.Context()))
+			sse := strings.Join([]string{
+				"event: response.created",
+				`data: {"type":"response.created","response":{"id":"resp_skip_ws","status":"in_progress"}}`,
+				"",
+				"event: response.completed",
+				`data: {"type":"response.completed","response":{"id":"resp_skip_ws","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3}}}`,
+				"",
+				"",
+			}, "\n")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		},
+	}
+
+	account := &Account{
+		ID:          6209,
+		Name:        "oauth-skip-ws-on-failover",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     httpUpstream,
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+
+	body := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"test","input":[{"type":"message","role":"user","content":"retry"}]}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.114.0")
+
+	forwardCtx := WithOpenAISkipCodexWSTransport(c.Request.Context())
+	result, err := svc.Forward(forwardCtx, c, account, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, int32(0), dialCount.Load(), "failover retry with skip-WS context must never dial a cold WS")
+	require.Equal(t, int32(1), httpCalls.Load(), "failover retry must go directly to HTTP upstream")
+}

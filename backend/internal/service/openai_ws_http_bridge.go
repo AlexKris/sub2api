@@ -613,7 +613,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		upstreamReq = upstreamReq.WithContext(withOpenAISkipCodexWSTransport(upstreamReq.Context()))
+		upstreamReq = upstreamReq.WithContext(WithOpenAISkipCodexWSTransport(upstreamReq.Context()))
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		if err != nil {
 			if turn == 1 {
