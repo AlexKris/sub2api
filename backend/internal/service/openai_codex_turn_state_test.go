@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func newTurnStateTestContext(t *testing.T, apiKeyID int64, sessionID string) (*gin.Context, *httptest.ResponseRecorder) {
@@ -393,4 +396,189 @@ func TestBuildOpenAIWSHeaders_CarriesSessionBetaFeatures(t *testing.T) {
 	apiKeyHeaders := build(t, &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, "")
 	require.Empty(t, apiKeyHeaders.Get("x-codex-beta-features"),
 		"非 Codex 后端不注入")
+}
+
+func TestCodexTurnStateCache_AutoInjectCrossAccountAndTurnIsolation(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	acctA := &Account{ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	acctB := &Account{ID: 102, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	t.Run("missing_client_header_auto_injected_for_same_account_thread_turn", func(t *testing.T) {
+		c, _ := newTurnStateTestContext(t, 7, "sess-1")
+		c.Request.Header.Set(openAIWSTurnMetadataHeader, `{"thread_id":"thr-1","turn_id":"turn-1"}`)
+
+		// Capture response turn-state from Account A
+		upstreamResp := http.Header{}
+		upstreamResp.Set("x-codex-turn-state", "blob-A-t1")
+		svc.relayOpenAICodexTurnState(c, acctA, upstreamResp)
+
+		// Next request in same turn omits X-Codex-Turn-State -> auto-injected for HTTP + HTTP->WS metadata
+		c2, _ := newTurnStateTestContext(t, 7, "sess-1")
+		c2.Request.Header.Set(openAIWSTurnMetadataHeader, `{"thread_id":"thr-1","turn_id":"turn-1"}`)
+		outHeader := http.Header{}
+		state, source := svc.resolveOpenAICodexTurnStateForAccount(c2, acctA, outHeader, nil)
+		require.Equal(t, "blob-A-t1", state)
+		require.Equal(t, "cache_injected", source)
+		require.Equal(t, "blob-A-t1", outHeader.Get("X-Codex-Turn-State"))
+
+		// Verify HTTP->WS attachCodexWSHeaderClientMetadata carries it into client_metadata
+		wsBody := attachCodexWSHeaderClientMetadata([]byte(`{"model":"gpt-5.4","input":[]}`), outHeader)
+		require.Equal(t, "blob-A-t1", gjson.GetBytes(wsBody, "client_metadata.x-codex-turn-state").String())
+	})
+
+	t.Run("thread_id_falls_back_to_raw_session_id_but_requires_turn_id", func(t *testing.T) {
+		c, _ := newTurnStateTestContext(t, 7, "raw-sess-fallback")
+		c.Request.Header.Set(openAIWSTurnMetadataHeader, `{"turn_id":"turn-fallback"}`)
+
+		svc.recordOpenAICodexTurnState(c, acctA, "blob-A-fallback", nil)
+
+		c2, _ := newTurnStateTestContext(t, 7, "raw-sess-fallback")
+		c2.Request.Header.Set(openAIWSTurnMetadataHeader, `{"turn_id":"turn-fallback"}`)
+		outHeader := http.Header{}
+		state, source := svc.resolveOpenAICodexTurnStateForAccount(c2, acctA, outHeader, nil)
+		require.Equal(t, "blob-A-fallback", state)
+		require.Equal(t, "cache_injected", source)
+
+		// Without turn_id, byTurn must not read or write cached state
+		cNoTurn, _ := newTurnStateTestContext(t, 7, "raw-sess-noturn")
+		svc.recordOpenAICodexTurnState(cNoTurn, acctA, "blob-no-turn", nil)
+		outNoTurn := http.Header{}
+		stateNoTurn, sourceNoTurn := svc.resolveOpenAICodexTurnStateForAccount(cNoTurn, acctA, outNoTurn, nil)
+		require.Empty(t, stateNoTurn)
+		require.Equal(t, "none", sourceNoTurn)
+		require.Empty(t, outNoTurn.Get("X-Codex-Turn-State"))
+	})
+
+	t.Run("cross_account_failover_strips_A_and_return_to_A_restores_A_cache", func(t *testing.T) {
+		cA, _ := newTurnStateTestContext(t, 7, "sess-failover")
+		cA.Request.Header.Set(openAIWSTurnMetadataHeader, `{"thread_id":"thr-fo","turn_id":"turn-fo"}`)
+		svc.recordOpenAICodexTurnState(cA, acctA, "blob-from-A", nil)
+
+		// Failover to Account B while client echoes A's header -> stripped, never sent to B
+		outB := http.Header{}
+		outB.Set("X-Codex-Turn-State", "blob-from-A")
+		stateB, sourceB := svc.resolveOpenAICodexTurnStateForAccount(cA, acctB, outB, nil)
+		require.Empty(t, stateB)
+		require.Equal(t, "stripped_foreign", sourceB)
+		require.Empty(t, outB.Get("X-Codex-Turn-State"))
+
+		// B mints its own turn-state
+		svc.recordOpenAICodexTurnState(cA, acctB, "blob-from-B", nil)
+
+		// Request returns to Account A carrying B's header -> B's header stripped and A's cached state injected
+		outReturnA := http.Header{}
+		outReturnA.Set("X-Codex-Turn-State", "blob-from-B")
+		stateA, sourceA := svc.resolveOpenAICodexTurnStateForAccount(cA, acctA, outReturnA, nil)
+		require.Equal(t, "blob-from-A", stateA)
+		require.Equal(t, "cache_injected", sourceA)
+		require.Equal(t, "blob-from-A", outReturnA.Get("X-Codex-Turn-State"))
+	})
+
+	t.Run("different_turn_id_does_not_reuse_previous_turn_state", func(t *testing.T) {
+		c1, _ := newTurnStateTestContext(t, 7, "sess-turns")
+		c1.Request.Header.Set(openAIWSTurnMetadataHeader, `{"thread_id":"thr-turns","turn_id":"turn-1"}`)
+		svc.recordOpenAICodexTurnState(c1, acctA, "blob-turn-1", nil)
+
+		c2, _ := newTurnStateTestContext(t, 7, "sess-turns")
+		c2.Request.Header.Set(openAIWSTurnMetadataHeader, `{"thread_id":"thr-turns","turn_id":"turn-2"}`)
+		out := http.Header{}
+		state, source := svc.resolveOpenAICodexTurnStateForAccount(c2, acctA, out, nil)
+		require.Empty(t, state)
+		require.Equal(t, "none", source)
+		require.Empty(t, out.Get("X-Codex-Turn-State"))
+	})
+
+	t.Run("ws_body_client_metadata_overrides_handshake_turn_id", func(t *testing.T) {
+		c, _ := newTurnStateTestContext(t, 7, "sess-ws-body")
+		c.Request.Header.Set(openAIWSTurnMetadataHeader, `{"thread_id":"thr-ws","turn_id":"turn-1"}`)
+		turn2Body := []byte(`{"type":"response.create","client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"thr-ws\",\"turn_id\":\"turn-2\"}"}}`)
+
+		svc.recordOpenAICodexTurnState(c, acctA, "blob-ws-turn-2", turn2Body)
+
+		state, source := svc.resolveOpenAICodexTurnStateForAccount(c, acctA, nil, turn2Body)
+		require.Equal(t, "blob-ws-turn-2", state)
+		require.Equal(t, "cache_injected", source)
+	})
+}
+
+func TestLookupOwnedSessionTurnState_StrictOwnershipIsolation(t *testing.T) {
+	store := NewOpenAIWSStateStore(nil)
+	svc := &OpenAIGatewayService{openaiWSStateStore: store}
+	acctA := &Account{ID: 201, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	acctB := &Account{ID: 202, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	// Residue in stateStore without positive byState ownership (e.g. after process restart or shared Redis)
+	store.BindSessionTurnState(1, "sess-orphan", "orphan-state-blob", time.Hour)
+	got, ok := svc.lookupOwnedSessionTurnState(1, "sess-orphan", acctA)
+	require.False(t, ok, "unknown owner stateStore entry must never be injected")
+	require.Empty(t, got)
+
+	// Owned by Account A -> allowed for Account A, strictly denied for Account B
+	c, _ := newTurnStateTestContext(t, 7, "sess-owned")
+	svc.recordOpenAICodexTurnState(c, acctA, "owned-by-A-blob", nil)
+	store.BindSessionTurnState(1, "sess-owned", "owned-by-A-blob", time.Hour)
+
+	gotA, okA := svc.lookupOwnedSessionTurnState(1, "sess-owned", acctA)
+	require.True(t, okA)
+	require.Equal(t, "owned-by-A-blob", gotA)
+
+	gotB, okB := svc.lookupOwnedSessionTurnState(1, "sess-owned", acctB)
+	require.False(t, okB, "Account A's stateStore entry must never be injected for Account B")
+	require.Empty(t, gotB)
+}
+
+func TestExtractOpenAICodexTurnStateFromMetadataEvent(t *testing.T) {
+	require.Equal(t, "meta-blob-1", extractOpenAICodexTurnStateFromMetadataEvent(
+		[]byte(`{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"meta-blob-1"}}`),
+	))
+	require.Equal(t, "meta-blob-2", extractOpenAICodexTurnStateFromMetadataEvent(
+		[]byte(`{"type":"codex.response.metadata","headers":{"X-Codex-Turn-State":["meta-blob-2"]}}`),
+	))
+	require.Empty(t, extractOpenAICodexTurnStateFromMetadataEvent(
+		[]byte(`{"type":"response.created","headers":{"x-codex-turn-state":"ignored"}}`),
+	))
+}
+
+func TestCodexTurnStateCache_TTLAndConcurrentRaceSafety(t *testing.T) {
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	cache := newOpenAICodexTurnStateCache()
+	cache.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	cache.record(1, "thr", "t1", "state-1")
+	got, ok := cache.lookupTurn(1, "thr", "t1")
+	require.True(t, ok)
+	require.Equal(t, "state-1", got)
+
+	mu.Lock()
+	now = now.Add(codexTurnStateCacheTTL + time.Minute)
+	mu.Unlock()
+
+	_, ok = cache.lookupTurn(1, "thr", "t1")
+	require.False(t, ok, "expired turn-state must not be returned")
+	_, ok = cache.ownerOf("state-1")
+	require.False(t, ok, "expired owner entry must not be returned")
+
+	// Concurrent stress for -race detector
+	liveCache := newOpenAICodexTurnStateCache()
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 64 {
+				acctID := int64(id%3 + 1)
+				turnID := fmt.Sprintf("turn-%d-%d", id, i)
+				blob := fmt.Sprintf("blob-%d-%d", id, i)
+				liveCache.record(acctID, "thr-race", turnID, blob)
+				_, _ = liveCache.ownerOf(blob)
+				_, _ = liveCache.lookupTurn(acctID, "thr-race", turnID)
+			}
+		}(g)
+	}
+	wg.Wait()
 }

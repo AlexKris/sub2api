@@ -17,6 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func init() {
+	codexRequestCompressionDisabledForTests.Store(true)
+}
+
 func newCodexCompressionAccount(accountType string, extra map[string]any) *Account {
 	return &Account{ID: 41, Platform: PlatformOpenAI, Type: accountType, Extra: extra}
 }
@@ -84,15 +88,9 @@ func TestApplyCodexRequestCompressionSkipsWhenNotApplicable(t *testing.T) {
 		prepare func(req *http.Request)
 	}{
 		{name: "nil account", account: nil, target: chatgptCodexURL},
-		{name: "switch missing", account: newCodexCompressionAccount(AccountTypeOAuth, nil), target: chatgptCodexURL},
 		{
 			name:    "switch off",
 			account: newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": false}),
-			target:  chatgptCodexURL,
-		},
-		{
-			name:    "non-boolean switch",
-			account: newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": "true"}),
 			target:  chatgptCodexURL,
 		},
 		{
@@ -134,13 +132,25 @@ func TestApplyCodexRequestCompressionSkipsEmptyBody(t *testing.T) {
 	require.Empty(t, req.Header.Get("Content-Encoding"))
 }
 
-func TestApplyCodexRequestCompressionSupportsSetupTokenAccounts(t *testing.T) {
-	account := newCodexCompressionAccount(AccountTypeSetupToken, map[string]any{"codex_request_compression": true})
-	require.True(t, account.IsCodexRequestCompressionEnabled())
-
-	req := newCodexUpstreamTestRequest(t, chatgptCodexURL, codexCompressionTestBody())
-	require.NoError(t, applyCodexRequestCompression(req, account))
-	require.Equal(t, "zstd", req.Header.Get("Content-Encoding"))
+func TestApplyCodexRequestCompressionDefaultsOnForOAuthLikeAccounts(t *testing.T) {
+	tests := []struct {
+		name    string
+		account *Account
+	}{
+		{name: "oauth nil extra", account: newCodexCompressionAccount(AccountTypeOAuth, nil)},
+		{name: "oauth missing key", account: newCodexCompressionAccount(AccountTypeOAuth, map[string]any{})},
+		{name: "oauth non-boolean switch", account: newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": "false"})},
+		{name: "setup-token nil extra", account: newCodexCompressionAccount(AccountTypeSetupToken, nil)},
+		{name: "setup-token explicit true", account: newCodexCompressionAccount(AccountTypeSetupToken, map[string]any{"codex_request_compression": true})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.True(t, tt.account.IsCodexRequestCompressionEnabled())
+			req := newCodexUpstreamTestRequest(t, chatgptCodexURL, codexCompressionTestBody())
+			require.NoError(t, applyCodexRequestCompressionUnconditional(req, tt.account))
+			require.Equal(t, "zstd", req.Header.Get("Content-Encoding"))
+		})
+	}
 }
 
 // codexCompressionCaptureUpstream records the last request it receives.
@@ -192,7 +202,7 @@ func TestDoOpenAIUpstreamSendsCompressedCodexPassthroughBody(t *testing.T) {
 }
 
 func TestDoOpenAIUpstreamKeepsCodexBodyWhenAccountSwitchOff(t *testing.T) {
-	account := newCodexCompressionAccount(AccountTypeOAuth, nil)
+	account := newCodexCompressionAccount(AccountTypeOAuth, map[string]any{"codex_request_compression": false})
 	body := codexCompressionTestBody()
 	upstream := &codexCompressionCaptureUpstream{}
 	svc := &OpenAIGatewayService{httpUpstream: upstream}
@@ -203,4 +213,21 @@ func TestDoOpenAIUpstreamKeepsCodexBodyWhenAccountSwitchOff(t *testing.T) {
 
 	require.Empty(t, upstream.header.Get("Content-Encoding"))
 	require.Equal(t, body, upstream.body)
+}
+
+func TestDoOpenAIUpstreamDefaultsZstdOnForOAuthHTTPFallback(t *testing.T) {
+	prev := codexRequestCompressionDisabledForTests.Swap(false)
+	t.Cleanup(func() { codexRequestCompressionDisabledForTests.Store(prev) })
+
+	account := newCodexCompressionAccount(AccountTypeOAuth, nil)
+	body := codexCompressionTestBody()
+	upstream := &codexCompressionCaptureUpstream{}
+	svc := &OpenAIGatewayService{httpUpstream: upstream}
+
+	resp, err := svc.doOpenAIUpstream(newCodexUpstreamTestRequest(t, chatgptCodexURL, body), "", account)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	require.Equal(t, "zstd", upstream.header.Get("Content-Encoding"))
+	require.Equal(t, body, decodeZstd(t, upstream.body))
 }

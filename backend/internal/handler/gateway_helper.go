@@ -263,18 +263,48 @@ func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context
 	}
 	defer h.DecrementWaitCount(ctx, userID)
 
-	releaseFunc, err = h.waitForUserSlot(ctx, userID, maxConcurrency, timeout)
+	releaseFunc, err = h.waitForSlotWithContext(ctx, "user", userID, maxConcurrency, timeout, false)
 	if err != nil {
 		return nil, err
 	}
 	return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
 }
 
-// waitForUserSlot polls for a user slot with the same backoff as
+// AcquireAccountSlotWithWaitContext acquires an account concurrency slot for a
+// connection that cannot carry SSE pings (such as a hijacked WebSocket turn).
+// It polls using pure context cancellation/timeout without touching c.Writer.
+func (h *ConcurrencyHelper) AcquireAccountSlotWithWaitContext(ctx context.Context, accountID int64, maxConcurrency int, timeout time.Duration) (func(), error) {
+	return h.waitForSlotWithContext(ctx, "account", accountID, maxConcurrency, timeout, true)
+}
+
+// waitForSlotWithContext polls for a concurrency slot with the same backoff as
 // waitForSlotWithPingTimeout, without writing anything to the client.
-func (h *ConcurrencyHelper) waitForUserSlot(ctx context.Context, userID int64, maxConcurrency int, timeout time.Duration) (func(), error) {
+func (h *ConcurrencyHelper) waitForSlotWithContext(ctx context.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, tryImmediate bool) (func(), error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	acquireSlot := func() (*service.AcquireResult, error) {
+		if slotType == "user" {
+			return h.concurrencyService.AcquireUserSlot(waitCtx, id, maxConcurrency)
+		}
+		return h.concurrencyService.AcquireAccountSlot(waitCtx, id, maxConcurrency)
+	}
+
+	if tryImmediate {
+		result, err := acquireSlot()
+		if err != nil {
+			if parentErr := ctx.Err(); parentErr != nil {
+				return nil, parentErr
+			}
+			if waitCtx.Err() != nil {
+				return nil, &ConcurrencyError{SlotType: slotType, IsTimeout: true}
+			}
+			return nil, err
+		}
+		if result.Acquired {
+			return result.ReleaseFunc, nil
+		}
+	}
 
 	backoff := initialBackoff
 	timer := time.NewTimer(backoff)
@@ -286,15 +316,15 @@ func (h *ConcurrencyHelper) waitForUserSlot(ctx context.Context, userID int64, m
 			if parentErr := ctx.Err(); parentErr != nil {
 				return nil, parentErr
 			}
-			return nil, &ConcurrencyError{SlotType: "user", IsTimeout: true}
+			return nil, &ConcurrencyError{SlotType: slotType, IsTimeout: true}
 		case <-timer.C:
-			result, err := h.concurrencyService.AcquireUserSlot(waitCtx, userID, maxConcurrency)
+			result, err := acquireSlot()
 			if err != nil {
 				if parentErr := ctx.Err(); parentErr != nil {
 					return nil, parentErr
 				}
 				if waitCtx.Err() != nil {
-					return nil, &ConcurrencyError{SlotType: "user", IsTimeout: true}
+					return nil, &ConcurrencyError{SlotType: slotType, IsTimeout: true}
 				}
 				return nil, err
 			}

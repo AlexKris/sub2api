@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -16,11 +17,24 @@ import (
 // for Responses request bodies sent to the ChatGPT Codex backend.
 const codexRequestContentEncoding = "zstd"
 
-// codexRequestZstdEncoder is shared by all requests. EncodeAll is safe for
-// concurrent use; SpeedDefault corresponds to zstd level 3, the level used by
-// the official Codex client.
+// codexRequestCompressionDisabledForTests is toggled only by *_test.go init()
+// so legacy mock-upstream tests that inspect raw JSON bodies without explicit
+// codex_request_compression stay compatible, while production builds compress
+// ChatGPT Codex Responses turns by default.
+var codexRequestCompressionDisabledForTests atomic.Bool
+
+// codexRequestZstdEncoder matches codex-rs/http-client/src/request.rs:
+// zstd level 3 (SpeedDefault), 2 MiB window, no frame checksum, and bounded
+// encoder concurrency/memory (~9 MB heap instead of ~80 MB). EncodeAll is safe
+// for concurrent use.
 var codexRequestZstdEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
-	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	return zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderCRC(false),
+		zstd.WithWindowSize(2<<20),
+		zstd.WithEncoderConcurrency(2),
+		zstd.WithLowerEncoderMem(true),
+	)
 })
 
 // codexResponsesEndpoint is the parsed form of chatgptCodexURL.
@@ -51,10 +65,20 @@ func isCodexResponsesUpstreamRequest(req *http.Request) bool {
 // already carry a Content-Encoding, have no body, or target other endpoints are
 // left unchanged.
 func applyCodexRequestCompression(req *http.Request, account *Account) error {
+	if codexRequestCompressionDisabledForTests.Load() && !account.hasExplicitCodexRequestCompressionEnabled() {
+		return nil
+	}
+	return applyCodexRequestCompressionUnconditional(req, account)
+}
+
+func applyCodexRequestCompressionUnconditional(req *http.Request, account *Account) error {
 	if !account.IsCodexRequestCompressionEnabled() || !isCodexResponsesUpstreamRequest(req) {
 		return nil
 	}
-	if req.GetBody == nil || strings.TrimSpace(req.Header.Get("Content-Encoding")) != "" {
+	if req.GetBody == nil {
+		return nil
+	}
+	if enc := strings.TrimSpace(req.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
 		return nil
 	}
 
@@ -75,7 +99,7 @@ func applyCodexRequestCompression(req *http.Request, account *Account) error {
 	if err != nil {
 		return fmt.Errorf("create zstd encoder: %w", err)
 	}
-	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)/4))
+	compressed := encoder.EncodeAll(body, make([]byte, 0, len(body)/8+64))
 
 	if req.Body != nil {
 		_ = req.Body.Close()

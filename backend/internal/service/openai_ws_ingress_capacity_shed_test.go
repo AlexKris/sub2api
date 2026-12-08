@@ -48,12 +48,15 @@ func TestProxyResponsesWebSocketFromClient_RewritesCapacityShedCodeForClient(t *
 		wantAbsent     []string
 	}{
 		{
-			name: "capacity_shed_error_and_failed_are_rewritten",
+			name: "post_output_capacity_shed_error_and_failed_are_rewritten",
 			upstreamEvents: [][]byte{
+				[]byte(`{"type":"response.created","response":{"id":"resp_shed","status":"in_progress"}}`),
+				[]byte(`{"type":"response.output_text.delta","delta":"partial"}`),
 				[]byte(`{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`),
 				[]byte(`{"type":"response.failed","response":{"id":"resp_shed","status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`),
 			},
 			wantContains: []string{
+				`"delta":"partial"`,
 				`"code":"server_error"`,
 				"Our servers are currently overloaded",
 			},

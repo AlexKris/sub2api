@@ -306,20 +306,82 @@ func (s *httpUpstreamService) upstreamDrainTimeout() time.Duration {
 
 // doUpstreamRequest owns cancellation for one attempt, without cancelling the
 // caller's context (which may be detached for billing or reused for retries).
+// It guards against HTTP/2 upload flow-control stalls and retries once on a
+// fresh connection when the request body is replayable via GetBody.
 func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...time.Duration) (*http.Response, error) {
 	var drainTimeout time.Duration
 	if len(drainTimeouts) > 0 {
 		drainTimeout = drainTimeouts[0]
 	}
-	ctx, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), drainTimeout)
-	resp, err := servertiming.Do(client, req.WithContext(ctx))
-	if err != nil {
-		cancel()
-		return resp, err
+	runAttempt := func(attemptReq *http.Request) (*http.Response, error, bool) {
+		ctx, cancel := pkghttputil.NewUpstreamAttemptContext(attemptReq.Context(), drainTimeout)
+		execReq := attemptReq.WithContext(ctx)
+
+		var st *uploadStallTry
+		var stalledErr *errUpstreamUploadStalled
+		var stallMu sync.Mutex
+		var stallOnce sync.Once
+		dropped := make(chan struct{})
+
+		timeout := upstreamUploadStallTimeout
+		if execReq.Body != nil && execReq.Body != http.NoBody && timeout > 0 {
+			st = newUploadStallTry(timeout, func() {
+				stallOnce.Do(func() {
+					stallMu.Lock()
+					stalledErr = &errUpstreamUploadStalled{after: timeout}
+					stallMu.Unlock()
+					cancel()
+					st.dropConn()
+					close(dropped)
+				})
+			})
+			execReq = st.attachToRequest(execReq)
+		}
+
+		resp, err := servertiming.Do(client, execReq)
+		if st != nil {
+			st.stop()
+		}
+		if err != nil {
+			cancel()
+			stallMu.Lock()
+			stalled := stalledErr
+			stallMu.Unlock()
+			if stalled != nil {
+				<-dropped
+				return nil, *stalled, true
+			}
+			return resp, err, false
+		}
+		decompressResponseBody(resp)
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+		return resp, nil, false
 	}
-	decompressResponseBody(resp)
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
-	return resp, nil
+
+	resp, err, stalled := runAttempt(req)
+	if stalled && req.GetBody != nil && req.Context().Err() == nil {
+		// Retry on a fresh connection; if the just-closed socket briefly races
+		// with pool selection, retry up to 3 times on closed-connection errors.
+		for retryIdx := 0; retryIdx < 3 && req.Context().Err() == nil; retryIdx++ {
+			freshBody, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				break
+			}
+			retryReq := req.Clone(req.Context())
+			retryReq.Body = freshBody
+			retryReq.Close = true
+			resp, err, _ = runAttempt(retryReq)
+			if err == nil || !errors.Is(err, net.ErrClosed) && !isClosedConnRetryErr(err) {
+				return resp, err
+			}
+			select {
+			case <-req.Context().Done():
+				return nil, err
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	return resp, err
 }
 
 type cancelOnCloseBody struct {

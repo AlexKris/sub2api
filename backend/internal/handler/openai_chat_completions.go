@@ -169,8 +169,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
+	transientCapacityPassCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
+	transientCapacityFailedIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
@@ -224,6 +226,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				return
 			} else {
 				if lastFailoverErr != nil {
+					if retryPass, canceled := retryTransientCapacityPoolPass(c.Request.Context(), failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches, &transientCapacityPassCount); canceled {
+						return
+					} else if retryPass {
+						continue
+					}
 					h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 				} else if lastPolicyFailure.denied() {
 					respondCompositePoolAttemptPolicyFailure(c, lastPolicyFailure, func(cc *gin.Context, status int, code, message string) {
@@ -461,8 +468,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
+					if failoverErr.RequestScopedTransient {
+						transientCapacityFailedIDs[account.ID] = struct{}{}
+					}
 					lastFailoverErr = failoverErr
-					if switchCount >= maxAccountSwitches {
+					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
+					if switchCount >= effectiveMaxSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -475,7 +486,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
 						zap.Int("switch_count", switchCount),
-						zap.Int("max_switches", maxAccountSwitches),
+						zap.Int("max_switches", effectiveMaxSwitches),
 					}, failoverErr)
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", switchFields...)
 					continue
