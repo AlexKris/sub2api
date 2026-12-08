@@ -985,9 +985,7 @@ func attachCodexWSHeaderClientMetadata(body []byte, headers http.Header) []byte 
 		cm = make(map[string]any, 2)
 	}
 	if turnState != "" {
-		if _, exists := cm["x-codex-turn-state"]; !exists {
-			cm["x-codex-turn-state"] = turnState
-		}
+		cm["x-codex-turn-state"] = turnState
 	}
 	if lite {
 		if _, exists := cm["ws_request_header_x_openai_internal_codex_responses_lite"]; !exists {

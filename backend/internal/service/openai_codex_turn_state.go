@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // openAICodexTurnStateHeader 是 Codex 的回合状态头。上游在响应头中铸造该
@@ -582,6 +583,62 @@ func (s *OpenAIGatewayService) lookupOwnedSessionTurnState(groupID int64, sessio
 // 被剥离且服务端缓存命中当前账号同回合，则自动补注。
 func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, account *Account, h http.Header) {
 	s.resolveOpenAICodexTurnStateForAccount(c, account, h, nil)
+}
+
+// syncOpenAICodexTurnStateClientMetadata enforces cross-account isolation on
+// body-embedded client_metadata.x-codex-turn-state (used by Codex WS frames).
+// Known-foreign blobs are stripped (and replaced with the server-cached blob if
+// byTurn hits); when injectIfMissing is true (native WS frames), an absent
+// client_metadata.x-codex-turn-state is auto-injected on a byTurn cache hit.
+func (s *OpenAIGatewayService) syncOpenAICodexTurnStateClientMetadata(
+	c *gin.Context,
+	account *Account,
+	payload []byte,
+	injectIfMissing bool,
+) ([]byte, string, string) {
+	if s == nil || account == nil || !account.UsesOpenAICodexProtocol() || len(payload) == 0 {
+		return payload, "", "none"
+	}
+	coords := stashOpenAICodexTurnCoords(c, payload)
+	cache := s.getCodexTurnStateCache()
+
+	bodyState := ""
+	if bytes.Contains(payload, codexClientMetadataNeedle) {
+		bodyState = strings.TrimSpace(gjson.GetBytes(payload, "client_metadata."+openAICodexTurnStateHeader).String())
+	}
+
+	if bodyState != "" {
+		foreign := false
+		if ownerID, known := cache.ownerOf(bodyState); known {
+			foreign = ownerID != account.ID
+		} else if s.isSessionTurnStateForeign(c, account) {
+			foreign = true
+		}
+		if !foreign {
+			return payload, bodyState, "client"
+		}
+		if cached, hit := cache.lookupTurn(account.ID, coords.threadID, coords.turnID); hit {
+			if updated, err := sjson.SetBytes(payload, "client_metadata."+openAICodexTurnStateHeader, cached); err == nil {
+				logOpenAIWSModeInfo("codex_turn_state account_id=%d source=cache_injected state_len=%d", account.ID, len(cached))
+				return updated, cached, "cache_injected"
+			}
+		}
+		if updated, err := sjson.DeleteBytes(payload, "client_metadata."+openAICodexTurnStateHeader); err == nil {
+			logOpenAIWSModeInfo("codex_turn_state account_id=%d source=stripped_foreign state_len=0", account.ID)
+			return updated, "", "stripped_foreign"
+		}
+		return payload, "", "stripped_foreign"
+	}
+
+	if injectIfMissing {
+		if cached, hit := cache.lookupTurn(account.ID, coords.threadID, coords.turnID); hit {
+			if updated, err := sjson.SetBytes(payload, "client_metadata."+openAICodexTurnStateHeader, cached); err == nil {
+				logOpenAIWSModeInfo("codex_turn_state account_id=%d source=cache_injected state_len=%d", account.ID, len(cached))
+				return updated, cached, "cache_injected"
+			}
+		}
+	}
+	return payload, "", "none"
 }
 
 // sweepOpenAICodexTurnStateOrigins 机会式清扫过期溯源记录：每 256 次写入

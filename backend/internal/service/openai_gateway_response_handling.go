@@ -546,6 +546,18 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			recordOpenAIEncryptedContentOwnersFromEvent(account, eventType, dataBytes)
+			if eventType == codexResponseMetadataEventType {
+				if metaTurnState := extractOpenAICodexTurnStateFromMetadataEvent(dataBytes); metaTurnState != "" {
+					if stageFirstOutput && !firstOutputStage.closed {
+						if attemptResponseHeaders == nil {
+							attemptResponseHeaders = http.Header{}
+						}
+						attemptResponseHeaders.Set(http.CanonicalHeaderKey(openAICodexTurnStateHeader), metaTurnState)
+					} else {
+						s.recordOpenAICodexTurnState(c, account, metaTurnState, nil)
+					}
+				}
+			}
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true
