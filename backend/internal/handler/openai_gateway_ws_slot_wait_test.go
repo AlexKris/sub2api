@@ -416,3 +416,206 @@ func TestConcurrencyHelper_WaitContextNeverWritesResponseWriter(t *testing.T) {
 	require.True(t, cErr.IsTimeout)
 	require.True(t, isConcurrencyWaitBusyError(err))
 }
+
+func TestResponsesWebSocket_ResetsFailoverBudgetAfterSuccessfulTurn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origDelays := transientCapacityPoolPassDelays
+	transientCapacityPoolPassDelays = [3]time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() {
+		transientCapacityPoolPassDelays = origDelays
+	})
+
+	const (
+		accountCount      = 7
+		turn1Failures     = 20
+		turn2Failures     = maxTransientCapacitySwitches // full 27-switch budget on Turn 2
+		turn2Marker       = "turn-2-marker"
+		overloadedFailure = `{"type":"response.failed","response":{"id":"resp_overloaded","status":"failed","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`
+	)
+
+	var (
+		mu             sync.Mutex
+		turn1Attempts  int
+		turn2Attempts  int
+		turn1FailedIDs = make(map[int64]struct{})
+		turn2SeenIDs   = make(map[int64]struct{})
+	)
+
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var accountID int64
+		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer sk-budget-")
+		_, _ = fmt.Sscanf(auth, "%d", &accountID)
+
+		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
+			CompressionMode: coderws.CompressionContextTakeover,
+		})
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		for {
+			readCtx, cancelRead := context.WithTimeout(r.Context(), 5*time.Second)
+			_, payload, readErr := conn.Read(readCtx)
+			cancelRead()
+			if readErr != nil {
+				return
+			}
+			isTurn2 := strings.Contains(string(payload), turn2Marker)
+
+			mu.Lock()
+			var response string
+			if !isTurn2 {
+				turn1Attempts++
+				if turn1Attempts <= turn1Failures {
+					turn1FailedIDs[accountID] = struct{}{}
+					response = overloadedFailure
+				} else {
+					response = `{"type":"response.completed","response":{"id":"resp_budget_turn_1","model":"gpt-5.4","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}`
+				}
+			} else {
+				turn2Attempts++
+				turn2SeenIDs[accountID] = struct{}{}
+				if turn2Attempts <= turn2Failures {
+					response = overloadedFailure
+				} else {
+					response = `{"type":"response.completed","response":{"id":"resp_budget_turn_2","model":"gpt-5.4","output":[],"usage":{"input_tokens":3,"output_tokens":2}}}`
+				}
+			}
+			mu.Unlock()
+
+			writeCtx, cancelWrite := context.WithTimeout(r.Context(), 5*time.Second)
+			writeErr := conn.Write(writeCtx, coderws.MessageText, []byte(response))
+			cancelWrite()
+			if writeErr != nil {
+				return
+			}
+		}
+	}))
+	defer upstreamServer.Close()
+
+	groupID := int64(4209)
+	accounts := make([]service.Account, 0, accountCount)
+	for i := 1; i <= accountCount; i++ {
+		accounts = append(accounts, service.Account{
+			ID:          int64(i),
+			Name:        fmt.Sprintf("openai-ws-budget-%d", i),
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 7,
+			Credentials: map[string]any{
+				"api_key":  fmt.Sprintf("sk-budget-%d", i),
+				"base_url": upstreamServer.URL,
+			},
+			Extra: map[string]any{
+				"openai_apikey_responses_websockets_v2_enabled": true,
+				"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeShared,
+			},
+		})
+	}
+
+	cfg := &config.Config{}
+	cfg.RunMode = config.RunModeSimple
+	cfg.Default.RateMultiplier = 1
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 5
+	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+
+	cache := &wsSlotWaitConcurrencyCache{}
+	concurrencySvc := service.NewConcurrencyService(cache)
+	concurrencySvc.SetAccountLoadBatchCacheTTL(0)
+	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	gatewaySvc := service.NewOpenAIGatewayService(
+		&openAIWSFailoverHandlerAccountRepoStub{accounts: accounts},
+		&openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 8)},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+		nil,
+		concurrencySvc,
+		service.NewBillingService(cfg, nil),
+		nil,
+		billingCacheSvc,
+		&compositeWSHTTPUpstream{},
+		&service.DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+
+	h := &OpenAIGatewayHandler{
+		cfg:                 cfg,
+		gatewayService:      gatewaySvc,
+		billingCacheService: billingCacheSvc,
+		apiKeyService:       &service.APIKeyService{},
+		concurrencyHelper:   NewConcurrencyHelper(concurrencySvc, SSEPingFormatComment, 5*time.Millisecond),
+		maxAccountSwitches:  3,
+	}
+
+	apiKey := &service.APIKey{
+		ID:      1809,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1709, Status: service.StatusActive},
+	}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 7})
+		c.Next()
+	})
+	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses"
+	clientConn, _, err := coderws.Dial(ctx, wsURL, nil)
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	// Turn 1 consumes 20 switches across the 7 accounts before succeeding on attempt 21.
+	turn1Payload := `{"type":"response.create","model":"gpt-5.4","instructions":"sys","input":[{"type":"message","role":"user","content":"turn-1-marker"}]}`
+	require.NoError(t, clientConn.Write(ctx, coderws.MessageText, []byte(turn1Payload)))
+	_, event1, err := clientConn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(event1, "type").String())
+	require.Equal(t, "resp_budget_turn_1", gjson.GetBytes(event1, "response.id").String())
+
+	// Turn 2 on the same WS connection must start with a fresh 27-switch budget and
+	// re-admit accounts that transiently returned 503 during Turn 1.
+	turn2Payload := `{"type":"response.create","model":"gpt-5.4","instructions":"sys","previous_response_id":"resp_budget_turn_1","input":[{"type":"message","role":"user","content":"` + turn2Marker + `"}]}`
+	require.NoError(t, clientConn.Write(ctx, coderws.MessageText, []byte(turn2Payload)))
+	_, event2, err := clientConn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(event2, "type").String())
+	require.Equal(t, "resp_budget_turn_2", gjson.GetBytes(event2, "response.id").String())
+
+	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, turn1Failures+1, turn1Attempts)
+	require.Equal(t, turn2Failures+1, turn2Attempts)
+	require.NotEmpty(t, turn1FailedIDs)
+	for id := range turn1FailedIDs {
+		_, retriedOnTurn2 := turn2SeenIDs[id]
+		require.True(t, retriedOnTurn2, "account %d that transiently failed on Turn 1 must be eligible again on Turn 2", id)
+	}
+}

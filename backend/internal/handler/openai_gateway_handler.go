@@ -3878,6 +3878,18 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					cyberMarked && !h.cyberPolicyLogOnly(c, apiKey),
 					turnErr,
 				)
+				if turnErr == nil {
+					// Reset per-turn failover state once a turn completes cleanly so long-lived
+					// WS sessions retain a full failover budget and re-admit accounts that only
+					// suffered transient failures on earlier turns.
+					switchCount = 0
+					transientCapacityPassCount = 0
+					clear(failedAccountIDs)
+					clear(transientCapacityFailedIDs)
+					clear(sameAccountRetryCount)
+					lastFailoverErr = nil
+					oauth429FailoverState = service.OpenAIOAuth429FailoverState{}
+				}
 				if turnErr != nil {
 					if result == nil || result.ImageCount <= 0 {
 						return
