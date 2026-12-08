@@ -747,11 +747,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
-	transientCapacityPassCount := 0
+	var transientCapacityPass transientCapacityPassState
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
-	transientCapacityFailedIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
@@ -824,6 +823,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if transientCapacityPass.ReleaseDeferred(failedAccountIDs) {
+				continue
+			}
 			reqLog.Warn("openai.account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
@@ -850,7 +852,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			if lastFailoverErr != nil {
-				if retryPass, canceled := retryTransientCapacityPoolPass(c.Request.Context(), failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches, &transientCapacityPassCount); canceled {
+				if retryPass, canceled := transientCapacityPass.RetryPoolPass(c.Request.Context(), failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 					return
 				} else if retryPass {
 					continue
@@ -866,6 +868,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if transientCapacityPass.ReleaseDeferred(failedAccountIDs) {
+				continue
+			}
 			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
@@ -873,6 +878,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 			return
 		}
+		transientCapacityPass.ReleaseDeferred(failedAccountIDs)
 		if previousResponseID != "" && selection != nil && selection.Account != nil {
 			reqLog.Debug("openai.account_selected_with_previous_response_id", zap.Int64("account_id", selection.Account.ID))
 		}
@@ -1041,6 +1047,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
+			if switchCount > 0 {
+				forwardCtx = service.WithOpenAISkipCodexWSTransport(forwardCtx)
+			}
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
@@ -1191,7 +1200,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					if failoverErr.RequestScopedTransient {
-						transientCapacityFailedIDs[account.ID] = struct{}{}
+						transientCapacityPass.RecordFailure(account.ID)
 					}
 					lastFailoverErr = failoverErr
 					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
@@ -1555,10 +1564,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
-	transientCapacityPassCount := 0
+	var transientCapacityPass transientCapacityPassState
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
-	transientCapacityFailedIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
@@ -1603,6 +1611,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				reqLog.Info("openai_messages.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if transientCapacityPass.ReleaseDeferred(failedAccountIDs) {
+				continue
+			}
 			reqLog.Warn("openai_messages.account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
@@ -1618,7 +1629,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				}
 			} else {
 				if lastFailoverErr != nil {
-					if retryPass, canceled := retryTransientCapacityPoolPass(c.Request.Context(), failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches, &transientCapacityPassCount); canceled {
+					if retryPass, canceled := transientCapacityPass.RetryPoolPass(c.Request.Context(), failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 						return
 					} else if retryPass {
 						continue
@@ -1635,6 +1646,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 		if selection == nil || selection.Account == nil {
+			if transientCapacityPass.ReleaseDeferred(failedAccountIDs) {
+				continue
+			}
 			cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
@@ -1642,6 +1656,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 			return
 		}
+		transientCapacityPass.ReleaseDeferred(failedAccountIDs)
 		account := selection.Account
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 			return
@@ -1717,6 +1732,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			forwardCtx := c.Request.Context()
 			if isPoolAttemptMsg {
 				forwardCtx = attemptPolicyMsg.AttemptCtx
+			}
+			if switchCount > 0 {
+				forwardCtx = service.WithOpenAISkipCodexWSTransport(forwardCtx)
 			}
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
@@ -1847,7 +1865,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					if failoverErr.RequestScopedTransient {
-						transientCapacityFailedIDs[account.ID] = struct{}{}
+						transientCapacityPass.RecordFailure(account.ID)
 					}
 					lastFailoverErr = failoverErr
 					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
@@ -3322,10 +3340,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
-	transientCapacityPassCount := 0
+	var transientCapacityPass transientCapacityPassState
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
-	transientCapacityFailedIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
@@ -3367,7 +3384,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		h.gatewayService.RecordOpenAIAccountSwitch()
 		failedAccountIDs[account.ID] = struct{}{}
 		if failoverErr.RequestScopedTransient {
-			transientCapacityFailedIDs[account.ID] = struct{}{}
+			transientCapacityPass.RecordFailure(account.ID)
 		}
 		lastFailoverErr = failoverErr
 		effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
@@ -3436,12 +3453,18 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			requestPlatform,
 		)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if transientCapacityPass.ReleaseDeferred(failedAccountIDs) {
+				continue
+			}
 			reqLog.Warn("openai.websocket_account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
 			if lastFailoverErr != nil {
-				if retryPass, canceled := retryTransientCapacityPoolPass(ctx, failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches, &transientCapacityPassCount); canceled {
+				if retryPass, canceled := transientCapacityPass.RetryPoolPass(ctx, failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 					return
 				} else if retryPass {
 					continue
@@ -3453,8 +3476,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if transientCapacityPass.ReleaseDeferred(failedAccountIDs) {
+				continue
+			}
 			if lastFailoverErr != nil {
-				if retryPass, canceled := retryTransientCapacityPoolPass(ctx, failedAccountIDs, transientCapacityFailedIDs, lastFailoverErr, switchCount, maxAccountSwitches, &transientCapacityPassCount); canceled {
+				if retryPass, canceled := transientCapacityPass.RetryPoolPass(ctx, failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 					return
 				} else if retryPass {
 					continue
@@ -3465,6 +3491,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			return
 		}
+		transientCapacityPass.ReleaseDeferred(failedAccountIDs)
 
 		account := selection.Account
 		wsAttemptCtx := ctx
@@ -3883,9 +3910,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					// WS sessions retain a full failover budget and re-admit accounts that only
 					// suffered transient failures on earlier turns.
 					switchCount = 0
-					transientCapacityPassCount = 0
+					transientCapacityPass.Reset()
 					clear(failedAccountIDs)
-					clear(transientCapacityFailedIDs)
 					clear(sameAccountRetryCount)
 					lastFailoverErr = nil
 					oauth429FailoverState = service.OpenAIOAuth429FailoverState{}

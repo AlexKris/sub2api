@@ -1168,6 +1168,10 @@ func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T
 }
 
 func TestRetryTransientCapacityPoolPass(t *testing.T) {
+	origDelays := transientCapacityPoolPassDelays
+	transientCapacityPoolPassDelays = [...]time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { transientCapacityPoolPassDelays = origDelays })
+
 	transientErr := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true}
 	hardErr := &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, RequestScopedTransient: false}
 
@@ -1175,32 +1179,65 @@ func TestRetryTransientCapacityPoolPass(t *testing.T) {
 	require.Equal(t, 10, effectiveMaxAccountSwitches(10, hardErr))
 	require.Equal(t, 40, effectiveMaxAccountSwitches(40, transientErr))
 
-	require.Equal(t, 300*time.Millisecond, transientCapacityPoolPassDelayFor(0))
-	require.Equal(t, 600*time.Millisecond, transientCapacityPoolPassDelayFor(1))
-	require.Equal(t, 1000*time.Millisecond, transientCapacityPoolPassDelayFor(2))
-	require.Equal(t, 1000*time.Millisecond, transientCapacityPoolPassDelayFor(5))
+	require.Equal(t, 300*time.Millisecond, origDelays[0])
+	require.Equal(t, 600*time.Millisecond, origDelays[1])
+	require.Equal(t, 1000*time.Millisecond, origDelays[2])
+	require.Equal(t, time.Millisecond, transientCapacityPoolPassDelayFor(-1))
+	require.Equal(t, time.Millisecond, transientCapacityPoolPassDelayFor(5))
 
+	// Multi-account pass: clears earlier transient accounts, preserves permanent
+	// exclusions, and temporarily defers clearing the most recently failed account
+	// until the next selection (or fallback) releases it.
 	failed := map[int64]struct{}{1: {}, 2: {}, 99: {}}
-	transient := map[int64]struct{}{1: {}, 2: {}}
-	passCount := 0
+	var pass transientCapacityPassState
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
 
-	retryPass, canceled := retryTransientCapacityPoolPass(context.Background(), failed, transient, transientErr, 7, 10, &passCount)
+	retryPass, canceled := pass.RetryPoolPass(context.Background(), failed, transientErr, 7, 10)
 	require.True(t, retryPass)
 	require.False(t, canceled)
-	require.Equal(t, 1, passCount)
-	require.Empty(t, transient)
-	require.Equal(t, map[int64]struct{}{99: {}}, failed, "permanent exclusions must remain intact")
+	require.Equal(t, 1, pass.passCount)
+	require.Empty(t, pass.failedIDs)
+	require.Equal(t, map[int64]struct{}{2: {}, 99: {}}, failed, "last-failed account must stay deferred and permanent exclusions must remain intact")
+	require.True(t, pass.ReleaseDeferred(failed))
+	require.Equal(t, map[int64]struct{}{99: {}}, failed, "releasing deferred account must restore it while keeping permanent exclusions")
+	require.False(t, pass.ReleaseDeferred(failed))
 
-	retryPass, canceled = retryTransientCapacityPoolPass(context.Background(), map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, maxTransientCapacitySwitches+1, 10, &passCount)
+	// Single transient account in the pass: clears immediately without deferral.
+	singleFailed := map[int64]struct{}{2: {}, 99: {}}
+	var singlePass transientCapacityPassState
+	singlePass.RecordFailure(2)
+	retryPass, canceled = singlePass.RetryPoolPass(context.Background(), singleFailed, transientErr, 1, 10)
+	require.True(t, retryPass)
+	require.False(t, canceled)
+	require.Equal(t, map[int64]struct{}{99: {}}, singleFailed)
+	require.False(t, singlePass.ReleaseDeferred(singleFailed))
+
+	// Switch budget exhausted: must not start another pass.
+	var exhaustedPass transientCapacityPassState
+	exhaustedPass.RecordFailure(1)
+	retryPass, canceled = exhaustedPass.RetryPoolPass(context.Background(), map[int64]struct{}{1: {}}, transientErr, maxTransientCapacitySwitches+1, 10)
 	require.False(t, retryPass)
 	require.False(t, canceled)
-	require.Equal(t, 1, passCount)
+	require.Equal(t, 0, exhaustedPass.passCount)
 
+	// Canceled context: returns canceled=true without mutating exclusions.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	retryPass, canceled = retryTransientCapacityPoolPass(canceledCtx, map[int64]struct{}{1: {}}, map[int64]struct{}{1: {}}, transientErr, 14, 10, &passCount)
+	var canceledPass transientCapacityPassState
+	canceledPass.RecordFailure(1)
+	retryPass, canceled = canceledPass.RetryPoolPass(canceledCtx, map[int64]struct{}{1: {}}, transientErr, 14, 10)
 	require.False(t, retryPass)
 	require.True(t, canceled)
+
+	// Reset clears all pass state (used between successful WS turns).
+	pass.RecordFailure(3)
+	pass.deferredClearID = 3
+	pass.Reset()
+	require.Equal(t, 0, pass.passCount)
+	require.Empty(t, pass.failedIDs)
+	require.Zero(t, pass.lastFailedID)
+	require.Zero(t, pass.deferredClearID)
 }
 
 func TestCapacityShedFailoverExhaustedPreservesServerIsOverloaded(t *testing.T) {

@@ -21,6 +21,17 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func (c *codexImageFitCache) reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.items)
+	c.order.Init()
+	c.bytes = 0
+}
+
 func makeTestPNGDataURL(t *testing.T, w, h int) string {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
