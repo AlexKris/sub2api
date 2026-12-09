@@ -1312,6 +1312,83 @@ func TestTransientCapacityPassState_JitterAndWallClockBudget(t *testing.T) {
 	require.False(t, pass.HasTransientFailure())
 }
 
+func TestTransientCapacityPassState_ImageOverloadRescueTriggerAndWallClockGrace(t *testing.T) {
+	transientErr := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true}
+	nonTransientErr := &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, RequestScopedTransient: false}
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	pass := transientCapacityPassState{
+		nowFunc:    func() time.Time { return now },
+		jitterFunc: func(base time.Duration) time.Duration { return base },
+		sleepFunc: func(_ context.Context, d time.Duration) bool {
+			now = now.Add(d)
+			return true
+		},
+	}
+
+	// Pass 0: never triggers even if elapsed >= 60s.
+	pass.RecordFailure(1)
+	now = pass.startedAt.Add(65 * time.Second)
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(nonTransientErr))
+
+	// Enter Pass 1 with elapsed < 60s -> must NOT trigger yet.
+	pass.Reset()
+	now = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	failed := map[int64]struct{}{1: {}, 2: {}}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	retry, canceled := pass.RetryPoolPass(context.Background(), failed, transientErr, 2, 10)
+	require.True(t, retry)
+	require.False(t, canceled)
+	require.Equal(t, 1, pass.passCount)
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
+
+	// Pass 1 + elapsed >= 60s -> triggers early rescue.
+	now = pass.startedAt.Add(transientCapacityImageRescueMinElapsed)
+	require.True(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(nonTransientErr))
+
+	// Marking stripped == 0 sets one-shot guard WITHOUT extending wall-clock past 120s.
+	pass.MarkImageOverloadRescued(0)
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr), "rescue attempt is one-shot per request/turn")
+	now = pass.startedAt.Add(transientCapacityMaxWallClock)
+	require.True(t, pass.WallClockExhausted(), "zero stripped images must not grant +30s wall-clock grace")
+
+	// Pass 2 (elapsed < 60s) -> triggers rescue; stripped >= 1 grants +30s grace (150s cap).
+	pass.Reset()
+	require.False(t, pass.imageRescued)
+	require.Zero(t, pass.rescueGrace)
+	now = time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
+	failed = map[int64]struct{}{1: {}, 2: {}}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	retry, _ = pass.RetryPoolPass(context.Background(), failed, transientErr, 2, 10)
+	require.True(t, retry)
+	failed[1], failed[2] = struct{}{}, struct{}{}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	retry, _ = pass.RetryPoolPass(context.Background(), failed, transientErr, 4, 10)
+	require.True(t, retry)
+	require.Equal(t, 2, pass.passCount)
+	require.True(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
+
+	pass.MarkImageOverloadRescued(1)
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
+
+	now = pass.startedAt.Add(transientCapacityMaxWallClock + 25*time.Second) // 145s (< 150s)
+	require.False(t, pass.WallClockExhausted())
+	failed[1], failed[2] = struct{}{}, struct{}{}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	retry, canceled = pass.RetryPoolPass(context.Background(), failed, transientErr, 6, 10)
+	require.True(t, retry, "145s with 2.5s delay remains inside 150s rescue budget")
+	require.False(t, canceled)
+
+	now = pass.startedAt.Add(transientCapacityMaxWallClock + transientCapacityImageRescueGrace) // 150s
+	require.True(t, pass.WallClockExhausted())
+}
+
 func TestCapacityShedFailoverExhaustedPreservesServerIsOverloaded(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

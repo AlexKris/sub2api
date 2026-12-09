@@ -2879,3 +2879,30 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexImageOverloadRescueEnabledDefaultAndOverride(t *testing.T) {
+	t.Run("default true when unset", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.True(t, cfg.Gateway.CodexImageOverloadRescueEnabled)
+	})
+
+	t.Run("yaml false disables rescue", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("gateway:\n  codex_image_overload_rescue_enabled: false\n"), 0o600))
+		t.Setenv("CONFIG_FILE", path)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.False(t, cfg.Gateway.CodexImageOverloadRescueEnabled)
+	})
+
+	t.Run("env false overrides default true", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_CODEX_IMAGE_OVERLOAD_RESCUE_ENABLED", "false")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.False(t, cfg.Gateway.CodexImageOverloadRescueEnabled)
+	})
+}

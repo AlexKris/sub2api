@@ -50,6 +50,12 @@ const (
 	// transientCapacityMaxWallClock 限制瞬时过载跨池重试的整体墙钟预算，防止极端持续
 	// 过载下无限拉长单次请求；sleep 期间已释放账号并发槽位。
 	transientCapacityMaxWallClock = 120 * time.Second
+	// transientCapacityImageRescueMinElapsed 允许已至少扫完 1 整池且耗时达 60s 的慢请求
+	// 提前触发历史图片剥离兜底，避免大含图请求耗尽墙钟仍无纯文本救命轮。
+	transientCapacityImageRescueMinElapsed = 60 * time.Second
+	// transientCapacityImageRescueGrace 在历史图片剥离成功减少 >=1 张图后追加最多 30s 墙钟宽限
+	// （默认总上限 150s），确保剥离后的纯文本救命轮至少能完成一整轮选号。
+	transientCapacityImageRescueGrace = 30 * time.Second
 	// transientCapacityJitterRatio 为 Pass 间退避引入 ±20% 抖动以打散重试风暴。
 	transientCapacityJitterRatio = 0.20
 	// maxProfitVetoAttempts 单次请求内允许的分组利润门终检否决次数上限。
@@ -226,6 +232,8 @@ func transientCapacityPoolPassDelayFor(passIndex int) time.Duration {
 	return transientCapacityPoolPassDelays[passIndex]
 }
 
+var transientCapacityNowFunc = time.Now
+
 // transientCapacityPassState tracks per-request transient capacity-shed
 // exclusions across pool passes. When resetting exclusions between passes with
 // more than one failed account, it temporarily keeps the most recently failed
@@ -240,6 +248,8 @@ type transientCapacityPassState struct {
 	deferredClearID int64
 	startedAt       time.Time
 	maxWallClock    time.Duration
+	rescueGrace     time.Duration
+	imageRescued    bool
 	nowFunc         func() time.Time
 	jitterFunc      func(time.Duration) time.Duration
 	sleepFunc       func(context.Context, time.Duration) bool
@@ -249,14 +259,45 @@ func (s *transientCapacityPassState) now() time.Time {
 	if s != nil && s.nowFunc != nil {
 		return s.nowFunc()
 	}
-	return time.Now()
+	return transientCapacityNowFunc()
 }
 
 func (s *transientCapacityPassState) wallClockLimit() time.Duration {
+	base := transientCapacityMaxWallClock
 	if s != nil && s.maxWallClock > 0 {
-		return s.maxWallClock
+		base = s.maxWallClock
 	}
-	return transientCapacityMaxWallClock
+	if s != nil && s.rescueGrace > 0 {
+		return base + s.rescueGrace
+	}
+	return base
+}
+
+// ShouldAttemptImageOverloadRescue reports whether the request/turn has entered
+// the last-chance overload rescue stage (at least 2 full pool passes failed, or
+// at least 1 full pool pass failed with >=60s elapsed) and has not yet attempted
+// historical image stripping.
+func (s *transientCapacityPassState) ShouldAttemptImageOverloadRescue(failoverErr *service.UpstreamFailoverError) bool {
+	if s == nil || s.imageRescued || failoverErr == nil || !failoverErr.RequestScopedTransient {
+		return false
+	}
+	if s.passCount >= 2 {
+		return true
+	}
+	return s.passCount >= 1 && !s.startedAt.IsZero() && s.now().Sub(s.startedAt) >= transientCapacityImageRescueMinElapsed
+}
+
+// MarkImageOverloadRescued marks the one-shot historical image rescue attempt
+// as completed and, when at least one historical image was removed, grants up
+// to 30s of extra wall-clock grace (150s total by default).
+func (s *transientCapacityPassState) MarkImageOverloadRescued(stripped int) {
+	if s == nil {
+		return
+	}
+	s.imageRescued = true
+	if stripped > 0 && s.rescueGrace < transientCapacityImageRescueGrace {
+		s.rescueGrace = transientCapacityImageRescueGrace
+	}
 }
 
 func applyTransientCapacityJitter(base time.Duration) time.Duration {
@@ -333,6 +374,8 @@ func (s *transientCapacityPassState) Reset() {
 	s.lastFailedID = 0
 	s.deferredClearID = 0
 	s.startedAt = time.Time{}
+	s.rescueGrace = 0
+	s.imageRescued = false
 }
 
 // RetryPoolPass clears only transient capacity-shed exclusions once every
