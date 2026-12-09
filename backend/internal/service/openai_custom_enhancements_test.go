@@ -1837,7 +1837,7 @@ func TestCodexWSTransport_TransientOverloadPreservesWarmSocket(t *testing.T) {
 						}
 						respID := fmt.Sprintf("resp_ok_c%d_t%d", connIdx, turnIdx)
 						conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress"}}`, respID))
-						conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.output_item.done","item":{"id":"msg_ok","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered answer","annotations":[]}]}}`))
+						conn.readCh <- []byte(`{"type":"response.output_item.done","item":{"id":"msg_ok","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered answer","annotations":[]}]}}`)
 						conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","output":[{"id":"msg_ok","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered answer","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":3}}}`, respID))
 					}
 					return conn
