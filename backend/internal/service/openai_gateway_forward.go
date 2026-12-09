@@ -1622,6 +1622,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		return nil, err
 	}
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
+	if c != nil && c.Request != nil {
+		if subagent := strings.TrimSpace(c.GetHeader(openAISubagentHeader)); subagent != "" {
+			req = req.WithContext(withOpenAICodexWSSubagent(req.Context(), subagent))
+		}
+	}
 
 	// Build authentication for this request. Agent Identity signs a fresh
 	// assertion here; OAuth/PAT/API-key keep their existing Bearer behavior.

@@ -620,6 +620,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
 	// 剥离后再出站；若缺失或剥离后同账号同回合命中服务端缓存，则自动补注。
 	s.resolveOpenAICodexTurnStateForAccount(c, account, req.Header, body)
+	if c != nil && c.Request != nil {
+		if subagent := strings.TrimSpace(c.GetHeader(openAISubagentHeader)); subagent != "" {
+			req = req.WithContext(withOpenAICodexWSSubagent(req.Context(), subagent))
+		}
+	}
 
 	// 覆盖入站鉴权残留，并注入上游认证
 	req.Header.Del("authorization")
