@@ -1048,7 +1048,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
 			if switchCount > 0 {
-				forwardCtx = service.WithOpenAISkipCodexWSTransport(forwardCtx)
+				forwardCtx = service.WithOpenAICodexWSSkipColdDial(forwardCtx)
 			}
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
@@ -1734,7 +1734,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				forwardCtx = attemptPolicyMsg.AttemptCtx
 			}
 			if switchCount > 0 {
-				forwardCtx = service.WithOpenAISkipCodexWSTransport(forwardCtx)
+				forwardCtx = service.WithOpenAICodexWSSkipColdDial(forwardCtx)
 			}
 			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()

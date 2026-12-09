@@ -354,7 +354,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
 			if switchCount > 0 {
-				forwardCtx = service.WithOpenAISkipCodexWSTransport(forwardCtx)
+				forwardCtx = service.WithOpenAICodexWSSkipColdDial(forwardCtx)
 			}
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()

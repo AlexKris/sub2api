@@ -114,7 +114,7 @@ func (u *skipWSRecordingUpstream) Do(req *http.Request, _ string, accountID int6
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.accountIDs = append(u.accountIDs, accountID)
-	u.skipWS = append(u.skipWS, service.IsOpenAISkipCodexWSTransport(req.Context()))
+	u.skipWS = append(u.skipWS, service.IsOpenAICodexWSSkipColdDial(req.Context()))
 	var resp *http.Response
 	if len(u.answers) > 0 {
 		resp = u.answers[0]
