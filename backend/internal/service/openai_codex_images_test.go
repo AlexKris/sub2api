@@ -4,6 +4,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -13,10 +14,16 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -201,7 +208,8 @@ func TestFitOpenAICodexInlineImages_ResizesPNGJPEGAndGIF(t *testing.T) {
 
 		newURL := gjson.GetBytes(out, "input.0.content.1.image_url").String()
 		mime, w, h := decodeDataURLDimensions(t, newURL)
-		require.Equal(t, "image/png", mime)
+		// High-entropy noise PNG has <30% flat/UI blocks so adaptive encoder routes it to JPEG q=85.
+		require.Equal(t, "image/jpeg", mime)
 		require.Equal(t, 2048, w)
 		require.Equal(t, 256, h)
 	})
@@ -283,11 +291,22 @@ func TestFitOpenAICodexInlineImages_UntouchedCases(t *testing.T) {
 		require.Equal(t, body, out)
 	})
 
-	t.Run("detail_original_allows_2200x1100_untouched", func(t *testing.T) {
-		body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","detail":"original","image_url":%q}]}]}`, oversizedPNG))
-		out, changed := fitOpenAICodexInlineImages(oauthAccount, body)
-		require.False(t, changed)
-		require.Equal(t, body, out)
+	t.Run("detail_original_keeps_2200x1100_dimensions", func(t *testing.T) {
+		// Compact 2200x1100 (<=160KB) under detail="original" stays completely untouched.
+		compact2200 := makeFlatTestPNGDataURL(t, 2200, 1100)
+		bodyCompact := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","detail":"original","image_url":%q}]}]}`, compact2200))
+		outCompact, changedCompact := fitOpenAICodexInlineImages(oauthAccount, bodyCompact)
+		require.False(t, changedCompact)
+		require.Equal(t, bodyCompact, outCompact)
+
+		// Bulky 2200x1100 (>160KB) under detail="original" re-encodes without shrinking dimensions.
+		bodyBulky := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","detail":"original","image_url":%q}]}]}`, oversizedPNG))
+		outBulky, changedBulky := fitOpenAICodexInlineImages(oauthAccount, bodyBulky)
+		require.True(t, changedBulky)
+		require.Less(t, len(outBulky), len(bodyBulky))
+		_, w, h := decodeDataURLDimensions(t, gjson.GetBytes(outBulky, "input.0.content.0.image_url").String())
+		require.Equal(t, 2200, w)
+		require.Equal(t, 1100, h)
 	})
 
 	t.Run("webp_and_http_urls_untouched", func(t *testing.T) {
@@ -404,4 +423,344 @@ func TestCodexImageHeaderHolds_OverflowSafe(t *testing.T) {
 	// Zero or negative dimensions must be rejected.
 	_, ok = codexImageHeaderHolds(image.Config{ColorModel: color.RGBAModel, Width: 0, Height: 100}, "png")
 	require.False(t, ok)
+}
+
+func make1080pDarkIDEWithRedGreenTextPNG(t *testing.T) (*image.RGBA, []byte, []image.Point) {
+	t.Helper()
+	const w, h = 1920, 1080
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+
+	// Realistic 1080p dark IDE + embedded smooth browser/image preview (>1MB raw RGBA PNG):
+	// - Dark editor canvas (#1e1e1e), sidebar (#252526), subtle smooth top/status gradients
+	// - Embedded smooth multi-tone browser preview (continuous tones >256 unique RGB colors,
+	//   realistic smooth shading rather than artificial pixel-alternating XOR static)
+	// - Dense anti-aliased monospace code lines with sharp red (#f14c4c) & green (#4ec9b0) tokens
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var r, g, b uint8 = 30, 30, 30
+			switch {
+			case y < 44:
+				// Smooth title/tab bar gradient
+				r = uint8(42 + (x*18)/w)
+				g = uint8(43 + (y*12)/44)
+				b = uint8(48 + (x*16)/w)
+			case y >= h-28:
+				// Status bar blue gradient
+				r = uint8(0 + (x*12)/w)
+				g = uint8(116 + (x*16)/w)
+				b = uint8(198 + (x*24)/w)
+			case x < 280:
+				// Sidebar with subtle depth gradient near divider
+				shade := uint8(37)
+				if x > 264 {
+					shade = uint8(37 - (x-264)/2)
+				}
+				r, g, b = shade, shade, shade+1
+			case x >= 1180 && y >= 72 && y < 1012:
+				// Smooth embedded browser/preview card with rich smooth 2D color gradients
+				// (thousands of unique 24-bit RGB colors, high raw RGBA PNG size, smooth contours).
+				px := float64(x-1180) / 720.0
+				py := float64(y-72) / 940.0
+				wave := 0.5 + 0.5*(px*(1-px)*4.0)*(py*(1-py)*4.0)
+				r = uint8(45 + 175*px*wave + 20*py)
+				g = uint8(55 + 160*py + 35*(1-px)*wave)
+				b = uint8(80 + 145*(1-px*0.6)*(0.4+0.6*py))
+			}
+			off := y*img.Stride + x*4
+			img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3] = r, g, b, 255
+		}
+	}
+
+	// Render dense anti-aliased syntax-highlighted monospace code lines across editor pane.
+	redColor := color.RGBA{R: 241, G: 76, B: 76, A: 255}
+	greenColor := color.RGBA{R: 78, G: 201, B: 176, A: 255}
+	var fgPixels []image.Point
+	state := uint32(0x9e3779b9)
+	for row := 0; row < 48; row++ {
+		baseY := 56 + row*20
+		for col := 0; col < 92; col++ {
+			baseX := 296 + col*9
+			state ^= state << 13
+			state ^= state >> 17
+			state ^= state << 5
+			if state%7 == 0 {
+				continue // word spacing
+			}
+			var c color.RGBA
+			recordFG := false
+			switch state % 8 {
+			case 0:
+				c = redColor
+				recordFG = true
+			case 1:
+				c = greenColor
+				recordFG = true
+			case 2:
+				c = color.RGBA{R: 86, G: 156, B: 214, A: 255}
+			case 3:
+				c = color.RGBA{R: 220, G: 220, B: 170, A: 255}
+			case 4:
+				c = color.RGBA{R: 197, G: 134, B: 192, A: 255}
+			default:
+				c = color.RGBA{R: 212, G: 212, B: 212, A: 255}
+			}
+			for gy := 0; gy < 13; gy++ {
+				for gx := 0; gx < 7; gx++ {
+					px, py := baseX+gx, baseY+gy
+					if ((state>>(uint((gx*3+gy)%24)))&1) == 0 && (gx == 1 || gx == 4 || gy == 2 || gy == 6 || gy == 10) {
+						img.SetRGBA(px, py, c)
+						if recordFG {
+							fgPixels = append(fgPixels, image.Pt(px, py))
+						}
+						// Smooth subpixel anti-alias edge (creates hundreds of blended shades around glyphs)
+						if gx+1 < 7 {
+							alpha := int(30 + ((state >> 5) & 63))
+							blend := color.RGBA{
+								R: uint8((int(c.R)*alpha + 30*(255-alpha)) / 255),
+								G: uint8((int(c.G)*alpha + 30*(255-alpha)) / 255),
+								B: uint8((int(c.B)*alpha + 30*(255-alpha)) / 255),
+								A: 255,
+							}
+							img.SetRGBA(px+1, py, blend)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var raw bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
+	require.NoError(t, enc.Encode(&raw, img))
+	require.Greater(t, raw.Len(), codexImageReencodeMinRawBytes, "fixture must exceed 160KB trigger")
+	return img, raw.Bytes(), fgPixels
+}
+
+func TestFitOpenAICodexInlineImages_Adaptive1080pDarkIDEWithRedGreenText(t *testing.T) {
+	defaultCodexImageFitCache.reset()
+	account := codexOAuthImageTestAccount()
+
+	origImg, origRaw, fgPixels := make1080pDarkIDEWithRedGreenTextPNG(t)
+	require.NotEmpty(t, fgPixels)
+	origURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(origRaw)
+	body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","detail":"auto","image_url":%q}]}]}`, origURL))
+
+	out, changed := fitOpenAICodexInlineImages(account, body)
+	require.True(t, changed, "1080p IDE PNG >160KB must trigger adaptive palette PNG compression")
+
+	newURL := gjson.GetBytes(out, "input.0.content.0.image_url").String()
+	mime, w, h := decodeDataURLDimensions(t, newURL)
+	require.Equal(t, "image/png", mime, "UI/code screenshot must stay image/png (never 4:2:0 JPEG)")
+	require.Equal(t, 1920, w)
+	require.Equal(t, 1080, h)
+
+	comma := strings.IndexByte(newURL, ',')
+	outRaw, err := base64.StdEncoding.DecodeString(newURL[comma+1:])
+	require.NoError(t, err)
+	reduction := 1.0 - float64(len(outRaw))/float64(len(origRaw))
+	require.GreaterOrEqual(t, reduction, 0.55, "expected >=55%% reduction on 1080p dark IDE PNG, got %.1f%% (%d -> %d)", reduction*100, len(origRaw), len(outRaw))
+
+	decoded, err := png.Decode(bytes.NewReader(outRaw))
+	require.NoError(t, err)
+	errs := make([]int, 0, len(fgPixels))
+	for _, pt := range fgPixels {
+		or, og, ob, _ := origImg.At(pt.X, pt.Y).RGBA()
+		dr, dg, db, _ := decoded.At(pt.X, pt.Y).RGBA()
+		maxChErr := max(
+			absInt(int(or>>8)-int(dr>>8)),
+			max(absInt(int(og>>8)-int(dg>>8)), absInt(int(ob>>8)-int(db>>8))),
+		)
+		errs = append(errs, maxChErr)
+	}
+	slices.Sort(errs)
+	p95 := errs[(len(errs)*95)/100]
+	require.LessOrEqual(t, p95, 12, "red/green text P95 max-channel error must be <=12, got %d", p95)
+}
+
+func TestFitOpenAICodexInlineImages_PhotoJPEGTransparentPNGAndDoubleCallIdempotency(t *testing.T) {
+	defaultCodexImageFitCache.reset()
+	account := codexOAuthImageTestAccount()
+
+	t.Run("continuous_tone_photo_png_reencodes_as_jpeg_same_size", func(t *testing.T) {
+		photoURL := makeTestPNGDataURL(t, 640, 480) // >160KB high-entropy opaque PNG within 2048px
+		body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, photoURL))
+		out, changed := fitOpenAICodexInlineImages(account, body)
+		require.True(t, changed)
+		newURL := gjson.GetBytes(out, "input.0.content.0.image_url").String()
+		mime, w, h := decodeDataURLDimensions(t, newURL)
+		require.Equal(t, "image/jpeg", mime)
+		require.Equal(t, 640, w)
+		require.Equal(t, 480, h)
+	})
+
+	t.Run("transparent_png_stays_lossless_png_with_alpha", func(t *testing.T) {
+		img := image.NewNRGBA(image.Rect(0, 0, 800, 600))
+		for y := 0; y < 600; y++ {
+			for x := 0; x < 800; x++ {
+				alpha := uint8(255)
+				if x < 200 {
+					alpha = 128
+				}
+				img.SetNRGBA(x, y, color.NRGBA{R: uint8(x % 256), G: uint8(y % 256), B: uint8((x + y) % 256), A: alpha})
+			}
+		}
+		var uncompressed bytes.Buffer
+		enc := png.Encoder{CompressionLevel: png.NoCompression}
+		require.NoError(t, enc.Encode(&uncompressed, img))
+		alphaURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(uncompressed.Bytes())
+		body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, alphaURL))
+
+		out, changed := fitOpenAICodexInlineImages(account, body)
+		require.True(t, changed)
+		newURL := gjson.GetBytes(out, "input.0.content.0.image_url").String()
+		mime, w, h := decodeDataURLDimensions(t, newURL)
+		require.Equal(t, "image/png", mime)
+		require.Equal(t, 800, w)
+		require.Equal(t, 600, h)
+		comma := strings.IndexByte(newURL, ',')
+		outRaw, err := base64.StdEncoding.DecodeString(newURL[comma+1:])
+		require.NoError(t, err)
+		dec, err := png.Decode(bytes.NewReader(outRaw))
+		require.NoError(t, err)
+		_, _, _, a := dec.At(50, 50).RGBA()
+		require.Equal(t, uint32(128), a>>8, "alpha channel must be preserved losslessly")
+	})
+
+	t.Run("double_call_forward_to_buildUpstreamRequest_is_idempotent_zero_reencode", func(t *testing.T) {
+		defaultCodexImageFitCache.reset()
+		_, origRaw, _ := make1080pDarkIDEWithRedGreenTextPNG(t)
+		origURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(origRaw)
+		body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, origURL))
+
+		before := codexImageRefitCount.Load()
+		out1, changed1 := fitOpenAICodexInlineImages(account, body)
+		require.True(t, changed1)
+		afterFirst := codexImageRefitCount.Load()
+		require.Equal(t, before+1, afterFirst)
+
+		// Second call on already-fitted body (simulates Forward:830 -> buildUpstreamRequest:1613)
+		// must hit self-idempotent cache entry with zero re-decode and unchanged bytes.
+		out2, changed2 := fitOpenAICodexInlineImages(account, out1)
+		require.False(t, changed2)
+		require.Equal(t, out1, out2)
+		require.Equal(t, afterFirst, codexImageRefitCount.Load(), "second call on fitted output must never decode or re-encode")
+
+		// Context flag WithOpenAICodexImagesFitted skips image fitting inside buildUpstreamRequest.
+		gin.SetMode(gin.TestMode)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		svc := &OpenAIGatewayService{}
+		req, err := svc.buildUpstreamRequest(WithOpenAICodexImagesFitted(context.Background()), c, account, out1, "tok", true, "", true)
+		require.NoError(t, err)
+		require.NotNil(t, req)
+		require.Equal(t, afterFirst, codexImageRefitCount.Load())
+	})
+}
+
+func TestOpenAIWSV2Passthrough_FitsInlineImagesOnFirstAndFollowUpFrames(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	defaultCodexImageFitCache.reset()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	svc := newPassthroughLifecycleService(cfg, upstream)
+
+	account := &Account{
+		ID:          7799,
+		Name:        "oauth-ws-passthrough-img",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-ws-img"},
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"openai_oauth_responses_websockets_v2_mode":    OpenAIWSIngressModePassthrough,
+		},
+	}
+
+	serverErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, acceptErr := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+		if acceptErr != nil {
+			serverErr <- acceptErr
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		conn.SetReadLimit(16 << 20)
+
+		msgType, firstMessage, readErr := ReadOpenAIWSClientMessage(
+			ctx,
+			conn,
+			3*time.Second,
+			coderws.StatusPolicyViolation,
+			"missing first response.create message",
+		)
+		if readErr != nil {
+			serverErr <- readErr
+			return
+		}
+		if msgType != coderws.MessageText {
+			serverErr <- fmt.Errorf("unexpected first frame type: %v", msgType)
+			return
+		}
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		req := r.Clone(ctx)
+		req.Header = req.Header.Clone()
+		ginCtx.Request = req
+		serverErr <- svc.ProxyResponsesWebSocketFromClient(ctx, ginCtx, conn, account, "tok-oauth", firstMessage, nil)
+	}))
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	client, _, err := coderws.Dial(ctx, wsURL, &coderws.DialOptions{
+		HTTPHeader: http.Header{
+			"User-Agent": []string{"codex_cli_rs/0.167.0"},
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = client.CloseNow() }()
+	client.SetReadLimit(16 << 20)
+
+	imgURL1 := makeTestPNGDataURL(t, 640, 480)
+	imgURL2 := makeTestPNGDataURL(t, 660, 480)
+
+	// Turn 1: firstClientMessage carries >160KB inline image.
+	turn1 := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, imgURL1)
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(turn1)))
+
+	sent1 := <-upstream.writes
+	require.Less(t, len(sent1), len(turn1), "first WS passthrough frame must shrink inline image before sending upstream")
+	require.NotEqual(t, imgURL1, gjson.GetBytes(sent1, "input.0.content.0.image_url").String())
+
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_ws_img_1","model":"gpt-5.4","output":[],"usage":{"input_tokens":5,"output_tokens":2}}}`)
+	_, ev1, err := client.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(ev1, "type").String())
+
+	// Turn 2: follow-up response.create frame carries another >160KB inline image.
+	turn2 := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_ws_img_1","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, imgURL2)
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(turn2)))
+
+	sent2 := <-upstream.writes
+	require.Less(t, len(sent2), len(turn2), "follow-up WS passthrough response.create frame must shrink inline image before sending upstream")
+	require.NotEqual(t, imgURL2, gjson.GetBytes(sent2, "input.0.content.0.image_url").String())
+
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_ws_img_2","model":"gpt-5.4","output":[],"usage":{"input_tokens":5,"output_tokens":2}}}`)
+	_, ev2, err := client.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(ev2, "type").String())
+
+	_ = client.Close(coderws.StatusNormalClosure, "done")
+	select {
+	case <-serverErr:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for passthrough handler exit")
+	}
 }
