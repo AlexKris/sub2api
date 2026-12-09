@@ -1326,26 +1326,28 @@ func TestTransientCapacityPassState_ImageOverloadRescueTriggerAndWallClockGrace(
 		},
 	}
 
-	// Pass 0: never triggers even if elapsed >= 60s.
+	// Pass 0 with elapsed < 45s: must NOT trigger regardless of how many accounts failed.
 	pass.RecordFailure(1)
-	now = pass.startedAt.Add(65 * time.Second)
+	pass.RecordFailure(2)
+	pass.RecordFailure(3)
+	pass.RecordFailure(4)
+	now = pass.startedAt.Add(transientCapacityImageRescueMinElapsed - time.Second) // 44s
 	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
 	require.False(t, pass.ShouldAttemptImageOverloadRescue(nonTransientErr))
 
-	// Enter Pass 1 with elapsed < 60s -> must NOT trigger yet.
+	// Pass 0 with elapsed >= 45s but only 1-2 distinct failed accounts: must NOT trigger (small-pool guard).
 	pass.Reset()
-	now = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	failed := map[int64]struct{}{1: {}, 2: {}}
+	now = time.Date(2026, 12, 9, 12, 10, 0, 0, time.UTC)
 	pass.RecordFailure(1)
+	now = pass.startedAt.Add(transientCapacityImageRescueMinElapsed) // 45s
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr), "1 failed account must not trigger in Pass 0")
 	pass.RecordFailure(2)
-	retry, canceled := pass.RetryPoolPass(context.Background(), failed, transientErr, 2, 10)
-	require.True(t, retry)
-	require.False(t, canceled)
-	require.Equal(t, 1, pass.passCount)
+	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr), "2 distinct failed accounts must not trigger in Pass 0")
+	pass.RecordFailure(2) // duplicate account ID must still count as 2 distinct accounts
 	require.False(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
 
-	// Pass 1 + elapsed >= 60s -> triggers early rescue.
-	now = pass.startedAt.Add(transientCapacityImageRescueMinElapsed)
+	// Pass 0 with elapsed >= 45s and >= 3 distinct failed accounts: triggers immediately.
+	pass.RecordFailure(3)
 	require.True(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
 	require.False(t, pass.ShouldAttemptImageOverloadRescue(nonTransientErr))
 
@@ -1355,22 +1357,19 @@ func TestTransientCapacityPassState_ImageOverloadRescueTriggerAndWallClockGrace(
 	now = pass.startedAt.Add(transientCapacityMaxWallClock)
 	require.True(t, pass.WallClockExhausted(), "zero stripped images must not grant +30s wall-clock grace")
 
-	// Pass 2 (elapsed < 60s) -> triggers rescue; stripped >= 1 grants +30s grace (150s cap).
+	// Pass 1 (after Pass 0 RetryPoolPass, even with elapsed < 45s): triggers immediately; stripped >= 1 grants +30s grace (150s cap).
 	pass.Reset()
 	require.False(t, pass.imageRescued)
 	require.Zero(t, pass.rescueGrace)
 	now = time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
-	failed = map[int64]struct{}{1: {}, 2: {}}
+	failed := map[int64]struct{}{1: {}, 2: {}}
 	pass.RecordFailure(1)
 	pass.RecordFailure(2)
-	retry, _ = pass.RetryPoolPass(context.Background(), failed, transientErr, 2, 10)
+	retry, canceled := pass.RetryPoolPass(context.Background(), failed, transientErr, 2, 10)
 	require.True(t, retry)
-	failed[1], failed[2] = struct{}{}, struct{}{}
-	pass.RecordFailure(1)
-	pass.RecordFailure(2)
-	retry, _ = pass.RetryPoolPass(context.Background(), failed, transientErr, 4, 10)
-	require.True(t, retry)
-	require.Equal(t, 2, pass.passCount)
+	require.False(t, canceled)
+	require.Equal(t, 1, pass.passCount)
+	require.Less(t, now.Sub(pass.startedAt), transientCapacityImageRescueMinElapsed)
 	require.True(t, pass.ShouldAttemptImageOverloadRescue(transientErr))
 
 	pass.MarkImageOverloadRescued(1)
@@ -1381,8 +1380,8 @@ func TestTransientCapacityPassState_ImageOverloadRescueTriggerAndWallClockGrace(
 	failed[1], failed[2] = struct{}{}, struct{}{}
 	pass.RecordFailure(1)
 	pass.RecordFailure(2)
-	retry, canceled = pass.RetryPoolPass(context.Background(), failed, transientErr, 6, 10)
-	require.True(t, retry, "145s with 2.5s delay remains inside 150s rescue budget")
+	retry, canceled = pass.RetryPoolPass(context.Background(), failed, transientErr, 4, 10)
+	require.True(t, retry, "145s with 1.2s delay remains inside 150s rescue budget")
 	require.False(t, canceled)
 
 	now = pass.startedAt.Add(transientCapacityMaxWallClock + transientCapacityImageRescueGrace) // 150s

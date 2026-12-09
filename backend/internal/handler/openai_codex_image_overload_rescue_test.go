@@ -92,7 +92,7 @@ func makeRescueMultiTurnHTTPBody(imgURL, encryptedContent string) string {
 	)
 }
 
-func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_Pass3(t *testing.T) {
+func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_Pass1AfterPass0(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	origDelays := transientCapacityPoolPassDelays
@@ -122,17 +122,18 @@ func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_Pass3(t *te
 	handler.Responses(c)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	// 2 accounts x 2 full passes (Pass 1 & Pass 2) keep original image -> Pass 3 attempt 5 strips & succeeds.
-	require.Len(t, upstream.bodies, 5)
-	require.Equal(t, []int64{1, 2, 1, 2, 1}, upstream.accountIDs)
-	for i := 0; i < 4; i++ {
-		require.Contains(t, string(upstream.bodies[i]), "input_image", "attempt %d (Pass 1-2) must preserve original image", i+1)
+	// Pass 0 tries all 2 accounts with original image -> RetryPoolPass enters passCount=1 -> attempt 3 strips & succeeds.
+	require.Len(t, upstream.bodies, 3)
+	require.Equal(t, []int64{1, 2, 1}, upstream.accountIDs)
+	for i := 0; i < 2; i++ {
+		require.Contains(t, string(upstream.bodies[i]), "input_image", "attempt %d (Pass 0) must preserve original image", i+1)
 		require.Contains(t, string(upstream.bodies[i]), imgURL, "attempt %d must keep exact image_url", i+1)
 	}
-	require.NotContains(t, string(upstream.bodies[4]), "input_image", "attempt 5 (Pass 3) must strip historical image")
-	require.Contains(t, string(upstream.bodies[4]), "earlier image omitted")
-	require.Contains(t, string(upstream.bodies[4]), encrypted, "encrypted_content must stay intact")
+	require.NotContains(t, string(upstream.bodies[2]), "input_image", "attempt 3 (Pass 1) must strip historical image")
+	require.Contains(t, string(upstream.bodies[2]), "earlier image omitted")
+	require.Contains(t, string(upstream.bodies[2]), encrypted, "encrypted_content must stay intact")
 	require.True(t, sink.ContainsMessageAtLevel("codex_image_overload_rescue path=http stripped_images=1", "info"))
+	require.True(t, sink.ContainsMessageAtLevel("pass=1", "info"))
 }
 
 func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_DisabledByConfig(t *testing.T) {
@@ -191,7 +192,62 @@ func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_SlowPass1Ea
 	const imgURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
 	reqBody := makeRescueMultiTurnHTTPBody(imgURL, "enc_grace")
 
-	t.Run("early_trigger_after_pass1_60s_and_succeeds_at_130s_within_150s_grace", func(t *testing.T) {
+	t.Run("slow_pass0_triggers_early_after_3_distinct_accounts_at_45s", func(t *testing.T) {
+		clockMu.Lock()
+		now = time.Date(2026, 12, 9, 17, 30, 0, 0, time.UTC)
+		clockMu.Unlock()
+
+		fourAccounts := make([]service.Account, 0, 4)
+		for i := 1; i <= 4; i++ {
+			fourAccounts = append(fourAccounts, service.Account{
+				ID:            int64(i),
+				Name:          fmt.Sprintf("slow-pass0-acct-%d", i),
+				Platform:      service.PlatformOpenAI,
+				Type:          service.AccountTypeOAuth,
+				Status:        service.StatusActive,
+				Schedulable:   true,
+				Priority:      i - 1,
+				Credentials:   map[string]any{"access_token": fmt.Sprintf("token-%d", i)},
+				AccountGroups: []service.AccountGroup{{AccountID: int64(i), GroupID: 3132}},
+			})
+		}
+
+		upstream := &imageOverloadRescueUpstream{
+			onRequest: func(attempt int, _ int64, body []byte) *http.Response {
+				switch attempt {
+				case 1:
+					// Account 1 fails at t=0.
+					return capacityShedHTTPOverloadResponse("315")
+				case 2:
+					// Account 2 fails at t=+46s: elapsed>=45s, but only 2 distinct accounts -> must NOT strip yet.
+					advanceClock(46 * time.Second)
+					return capacityShedHTTPOverloadResponse("315")
+				case 3:
+					// Account 3 fails at t=+46s: 3 distinct accounts && elapsed>=45s -> triggers Pass 0 early rescue!
+					return capacityShedHTTPOverloadResponse("315")
+				default:
+					if !bytes.Contains(body, []byte("input_image")) {
+						return astra200()
+					}
+					return capacityShedHTTPOverloadResponse("315")
+				}
+			},
+		}
+		handler := newStickyOpenAIResponsesTestHandler(t, &dynamicSchedulableAccountRepo{accounts: fourAccounts}, nil, upstream)
+		handler.cfg.Gateway.CodexImageOverloadRescueEnabled = true
+
+		c, rec := newAstraProFailoverContext(t, reqBody)
+		handler.Responses(c)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, []int64{1, 2, 3, 4}, upstream.accountIDs)
+		require.Contains(t, string(upstream.bodies[0]), "input_image")
+		require.Contains(t, string(upstream.bodies[1]), "input_image")
+		require.Contains(t, string(upstream.bodies[2]), "input_image", "only 2 failed accounts before attempt 3 must keep original image")
+		require.NotContains(t, string(upstream.bodies[3]), "input_image", "3 distinct failed accounts at >=45s in Pass 0 must strip before attempt 4")
+	})
+
+	t.Run("pass1_triggers_and_succeeds_at_130s_within_150s_grace", func(t *testing.T) {
 		clockMu.Lock()
 		now = time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
 		clockMu.Unlock()
@@ -200,10 +256,10 @@ func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_SlowPass1Ea
 			onRequest: func(attempt int, _ int64, body []byte) *http.Response {
 				switch attempt {
 				case 1:
-					// Pass 1 account 1 fails at t=0 -> startedAt set.
+					// Pass 0 account 1 fails at t=0 -> startedAt set.
 					return capacityShedHTTPOverloadResponse("315")
 				case 2:
-					// Pass 1 finishes at t=+65s -> RetryPoolPass enters passCount=1 with elapsed=65s >= 60s -> triggers rescue!
+					// Pass 0 finishes at t=+65s (2-account pool: <3 failed accounts in Pass 0) -> RetryPoolPass enters passCount=1 -> triggers rescue!
 					advanceClock(65 * time.Second)
 					return capacityShedHTTPOverloadResponse("315")
 				case 3:
@@ -228,7 +284,7 @@ func TestOpenAIGatewayHandlerResponses_HistoricalImageOverloadRescue_SlowPass1Ea
 		require.Len(t, upstream.bodies, 4)
 		require.Contains(t, string(upstream.bodies[0]), "input_image")
 		require.Contains(t, string(upstream.bodies[1]), "input_image")
-		require.NotContains(t, string(upstream.bodies[2]), "input_image", "passCount==1 with elapsed>=60s must strip before attempt 3")
+		require.NotContains(t, string(upstream.bodies[2]), "input_image", "passCount==1 must strip before attempt 3")
 		require.NotContains(t, string(upstream.bodies[3]), "input_image", "attempt 4 at 130s must succeed within 150s rescue grace")
 	})
 
@@ -376,20 +432,19 @@ func TestResponsesWebSocket_InTurnFailover_HistoricalImageOverloadRescueAndSingl
 	mu.Lock()
 	defer mu.Unlock()
 	// Attempt 0: incremental Turn 2 on Account 2 (503 -> triggers in_turn_failover).
-	// Attempt 1 (Pass 1 Account 1), Attempt 2-3 (Pass 2 Accounts 2 & 1): full replay WITH input_image.
-	// Attempt 4 (Pass 3 first account): stripped historical input_image -> succeeds!
-	require.Len(t, turn2Payloads, 5)
-	require.Equal(t, []int64{2, 1, 2, 1, 2}, turn2AccountIDs)
+	// Attempt 1 (Pass 0 Account 1): full replay WITH input_image (503 -> Pass 0 exhausted, RetryPoolPass enters passCount=1).
+	// Attempt 2 (Pass 1 Account 2): stripped historical input_image -> succeeds immediately!
+	require.Len(t, turn2Payloads, 3)
+	require.Equal(t, []int64{2, 1, 2}, turn2AccountIDs)
 	require.Equal(t, "resp_ws_t1", gjson.GetBytes(turn2Payloads[0], "previous_response_id").String())
-	for i := 1; i <= 3; i++ {
-		require.False(t, gjson.GetBytes(turn2Payloads[i], "previous_response_id").Exists())
-		require.Contains(t, string(turn2Payloads[i]), "input_image", "WS in_turn_failover Pass 1-2 attempt %d must keep original image", i)
-	}
-	lastPayload := string(turn2Payloads[4])
-	require.NotContains(t, lastPayload, "input_image", "WS in_turn_failover Pass 3 must strip historical image")
+	require.False(t, gjson.GetBytes(turn2Payloads[1], "previous_response_id").Exists())
+	require.Contains(t, string(turn2Payloads[1]), "input_image", "WS in_turn_failover Pass 0 attempt 1 must keep original image")
+	lastPayload := string(turn2Payloads[2])
+	require.NotContains(t, lastPayload, "input_image", "WS in_turn_failover Pass 1 must strip historical image")
 	require.Contains(t, lastPayload, "earlier image omitted")
 	require.Contains(t, lastPayload, encryptedBlob, "encrypted_content must survive WS historical image rescue intact")
 	require.True(t, sink.ContainsMessageAtLevel("codex_image_overload_rescue path=ws stripped_images=1", "info"))
+	require.True(t, sink.ContainsMessageAtLevel("pass=1", "info"))
 	// Across Turn 1 (2 attempts) + Turn 2 in_turn_failover (5 attempts), codex_image_fit must log at most twice (once per unique turn payload, never once per retry).
 	require.LessOrEqual(t, countSinkSubstr("codex_image_fit "), 2)
 }
