@@ -350,8 +350,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		c.Set("openai_passthrough", true)
 	}
 
-	if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
-		body = fittedBody
+	if !IsOpenAICodexImagesFitted(ctx) {
+		if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
+			body = fittedBody
+		}
 	}
 
 	agentTaskRecoveryTried := false

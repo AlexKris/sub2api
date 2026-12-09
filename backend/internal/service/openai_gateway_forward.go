@@ -827,10 +827,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			reqBody = nil
 		}
 	}
-	if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
-		body = fittedBody
-		requestView = newOpenAIRequestView(body)
-		reqBody = nil
+	if !IsOpenAICodexImagesFitted(ctx) {
+		if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
+			body = fittedBody
+			requestView = newOpenAIRequestView(body)
+			reqBody = nil
+		}
 	}
 	imageBillingModel := ""
 	imageSizeTier := ""
@@ -1610,8 +1612,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		return nil, err
 	}
 
-	if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
-		body = fittedBody
+	if !IsOpenAICodexImagesFitted(ctx) {
+		if fittedBody, fitted := fitOpenAICodexInlineImages(account, body); fitted {
+			body = fittedBody
+		}
 	}
 	if cleaned, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, body, false); len(cleaned) > 0 {
 		body = cleaned

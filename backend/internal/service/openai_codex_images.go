@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
+	"golang.org/x/image/webp"
 )
 
 var codexInputImageNeedle = []byte("input_image")
@@ -39,7 +41,61 @@ const (
 	codexImageHoldsMost       = codexImageMaxDecodedBytes + 1
 	// codexImageJPEGQuality matches official Codex client JPEG re-encode quality.
 	codexImageJPEGQuality = 85
+	// codexImageReencodeMinRawBytes triggers deterministic same-size re-encoding for
+	// bulky inline images (e.g. 1080p PNG screenshots) independent of total request body size.
+	codexImageReencodeMinRawBytes = 160 * 1024
+	// codexImageFlatBlockThreshold separates UI/code/hybrid screenshots (>=30% flat/UI
+	// 8x8 blocks -> 256-color palette PNG) from continuous-tone photos (<30% -> JPEG q=85).
+	codexImageFlatBlockThreshold = 0.30
 )
+
+type openAICodexImagesFittedCtxKey struct{}
+
+// WithOpenAICodexImagesFitted marks ctx as already having passed
+// FitOpenAICodexInlineImages so failover retries skip rescanning large bodies.
+func WithOpenAICodexImagesFitted(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAICodexImagesFittedCtxKey{}, true)
+}
+
+// IsOpenAICodexImagesFitted reports whether inline Codex images in the request
+// body have already been fitted for the current request.
+func IsOpenAICodexImagesFitted(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(openAICodexImagesFittedCtxKey{}).(bool)
+	return v
+}
+
+// FitOpenAICodexInlineImages exposes fitOpenAICodexInlineImages for handler-level
+// request-scoped reuse across failover attempts.
+func FitOpenAICodexInlineImages(account *Account, body []byte) ([]byte, bool) {
+	return fitOpenAICodexInlineImages(account, body)
+}
+
+type codexPNGBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *codexPNGBufferPool) Get() *png.EncoderBuffer {
+	if v := p.pool.Get(); v != nil {
+		if buf, ok := v.(*png.EncoderBuffer); ok {
+			return buf
+		}
+	}
+	return nil
+}
+
+func (p *codexPNGBufferPool) Put(b *png.EncoderBuffer) {
+	if b != nil {
+		p.pool.Put(b)
+	}
+}
+
+var defaultCodexPNGBufferPool codexPNGBufferPool
 
 var (
 	codexImageCacheMaxEntries = 512
@@ -96,15 +152,7 @@ func (l codexImageLimits) targetSize(w, h int) (int, int) {
 }
 
 type codexImageFitEntry struct {
-	mime string
-	data []byte
-}
-
-func (e codexImageFitEntry) dataURL() string {
-	if len(e.data) == 0 {
-		return ""
-	}
-	return "data:" + e.mime + ";base64," + base64.StdEncoding.EncodeToString(e.data)
+	dataURL string
 }
 
 type codexImageFitJob struct {
@@ -186,14 +234,14 @@ func (c *codexImageFitCache) put(k [32]byte, e codexImageFitEntry) {
 	now := c.nowFunc()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.items[k]; ok || len(e.data) > codexImageCacheMaxBytes {
+	if _, ok := c.items[k]; ok || len(e.dataURL) > codexImageCacheMaxBytes {
 		return
 	}
-	for c.order.Len() > 0 && (c.bytes+len(e.data) > codexImageCacheMaxBytes || len(c.items) >= codexImageCacheMaxEntries) {
+	for c.order.Len() > 0 && (c.bytes+len(e.dataURL) > codexImageCacheMaxBytes || len(c.items) >= codexImageCacheMaxEntries) {
 		c.dropLocked(c.order.Back())
 	}
 	c.items[k] = c.order.PushFront(&codexImageCacheItem{key: k, e: e, used: now})
-	c.bytes += len(e.data)
+	c.bytes += len(e.dataURL)
 }
 
 func (c *codexImageFitCache) dropLocked(el *list.Element) {
@@ -202,7 +250,7 @@ func (c *codexImageFitCache) dropLocked(el *list.Element) {
 		return
 	}
 	delete(c.items, it.key)
-	c.bytes -= len(it.e.data)
+	c.bytes -= len(it.e.dataURL)
 }
 
 // fitOpenAICodexInlineImages downscales oversized inline data-URL input_image
@@ -337,7 +385,7 @@ func fitCodexImageJobs(accountID int64, jobs []codexImageFitJob) (cacheHits int)
 		}
 		j.key = codexImageFitKey(j.url, j.limits)
 		if e, ok := defaultCodexImageFitCache.get(j.key); ok {
-			j.with, j.changed, j.cached = e.dataURL(), len(e.data) > 0, true
+			j.with, j.changed, j.cached = e.dataURL, e.dataURL != "", true
 			cacheHits++
 			continue
 		}
@@ -365,11 +413,17 @@ func fitCodexImageJobs(accountID int64, jobs []codexImageFitJob) (cacheHits int)
 		fitCodexImageBatch(accountID, jobs, order[batch[0]:batch[1]], made)
 	}
 	for _, i := range order {
-		defaultCodexImageFitCache.put(jobs[i].key, *made[jobs[i].key])
+		entry := *made[jobs[i].key]
+		defaultCodexImageFitCache.put(jobs[i].key, entry)
+		// Register self-idempotent no-op entry for the produced output so nested
+		// calls (e.g. Forward -> buildUpstreamRequest) hit cache with zero re-decode.
+		if entry.dataURL != "" {
+			defaultCodexImageFitCache.put(codexImageFitKey(entry.dataURL, jobs[i].limits), codexImageFitEntry{})
+		}
 	}
 	for _, i := range todo {
 		e := made[jobs[i].key]
-		jobs[i].with, jobs[i].changed = e.dataURL(), len(e.data) > 0
+		jobs[i].with, jobs[i].changed = e.dataURL, e.dataURL != ""
 	}
 	return cacheHits
 }
@@ -482,7 +536,8 @@ func refitCodexImage(accountID int64, b64 string, limits codexImageLimits) codex
 		return codexImageFitEntry{}
 	}
 	w, h := limits.targetSize(cfg.Width, cfg.Height)
-	if w == cfg.Width && h == cfg.Height && format != "gif" {
+	resized := w != cfg.Width || h != cfg.Height
+	if !resized && format != "gif" && len(raw) <= codexImageReencodeMinRawBytes {
 		return codexImageFitEntry{}
 	}
 
@@ -494,6 +549,8 @@ func refitCodexImage(accountID int64, b64 string, limits codexImageLimits) codex
 		src, err = jpeg.Decode(bytes.NewReader(raw))
 	case "gif":
 		src, err = gif.Decode(bytes.NewReader(raw))
+	case "webp":
+		src, err = webp.Decode(bytes.NewReader(raw))
 	default:
 		return codexImageFitEntry{}
 	}
@@ -505,26 +562,451 @@ func refitCodexImage(accountID int64, b64 string, limits codexImageLimits) codex
 		return codexImageFitEntry{}
 	}
 	codexImageRefitCount.Add(1)
-	if w != cfg.Width || h != cfg.Height {
-		src = codexTriangleResize(src, w, h)
-	}
-	var out bytes.Buffer
-	mime := "image/png"
-	if format == "jpeg" {
-		mime = "image/jpeg"
-		err = jpeg.Encode(&out, src, &jpeg.Options{Quality: codexImageJPEGQuality})
+	var rgba *image.RGBA
+	if resized {
+		rgba = codexTriangleResize(src, w, h)
 	} else {
-		err = png.Encode(&out, src)
+		rgba = codexImageToRGBA(src)
 	}
-	if err != nil {
+
+	var out bytes.Buffer
+	mime, encErr := encodeCodexImageAdaptive(&out, rgba, format)
+	if encErr != nil {
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] WARN codex_image_fit_skip account_id=%d reason=encode_failed format=%s raw_bytes=%d", accountID, format, len(raw))
 		return codexImageFitEntry{}
 	}
-	// Never inflate an image: if re-encoding is not strictly smaller, keep original bytes.
-	if out.Len() >= len(raw) {
+	// Same-size re-encodes require >=10% net byte savings; resized/GIF only require strictly smaller bytes.
+	if !resized && format != "gif" {
+		if out.Len() > len(raw)*9/10 {
+			return codexImageFitEntry{}
+		}
+	} else if out.Len() >= len(raw) {
 		return codexImageFitEntry{}
 	}
-	return codexImageFitEntry{mime: mime, data: out.Bytes()}
+	return codexImageFitEntry{
+		dataURL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(out.Bytes()),
+	}
+}
+
+func codexImageToRGBA(src image.Image) *image.RGBA {
+	b := src.Bounds()
+	if rgba, ok := src.(*image.RGBA); ok && rgba.Rect.Min == (image.Point{}) {
+		return rgba
+	}
+	rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(rgba, rgba.Rect, src, b.Min, draw.Src)
+	return rgba
+}
+
+func codexImageIsOpaque(rgba *image.RGBA) bool {
+	w, h := rgba.Rect.Dx(), rgba.Rect.Dy()
+	for y := 0; y < h; y++ {
+		row := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		for x := 3; x < len(row); x += 4 {
+			if row[x] != 255 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// codexImageFlatOrUIBlockRatio classifies opaque images via deterministic 8x8
+// block flatness and sharp-run checks: UI/code/hybrid screenshots have abundant
+// flat or crisp-run blocks (>=30%), while continuous-tone photos do not.
+func codexImageFlatOrUIBlockRatio(rgba *image.RGBA) float64 {
+	w, h := rgba.Rect.Dx(), rgba.Rect.Dy()
+	bxCount := w / 8
+	byCount := h / 8
+	if bxCount == 0 || byCount == 0 {
+		return 1.0
+	}
+	flatOrUI := 0
+	total := bxCount * byCount
+	for by := 0; by < byCount; by++ {
+		y0 := by * 8
+		for bx := 0; bx < bxCount; bx++ {
+			x0 := bx * 8
+			var minR, minG, minB uint8 = 255, 255, 255
+			var maxR, maxG, maxB uint8
+			sameAdj := 0
+			for dy := 0; dy < 8; dy++ {
+				row := rgba.Pix[(y0+dy)*rgba.Stride+x0*4:]
+				for dx := 0; dx < 8; dx++ {
+					off := dx * 4
+					r, g, bl := row[off], row[off+1], row[off+2]
+					if r < minR {
+						minR = r
+					}
+					if r > maxR {
+						maxR = r
+					}
+					if g < minG {
+						minG = g
+					}
+					if g > maxG {
+						maxG = g
+					}
+					if bl < minB {
+						minB = bl
+					}
+					if bl > maxB {
+						maxB = bl
+					}
+					if dx > 0 && r == row[off-4] && g == row[off-3] && bl == row[off-2] {
+						sameAdj++
+					}
+				}
+			}
+			spread := max(int(maxR-minR), max(int(maxG-minG), int(maxB-minB)))
+			// Flat background/panel block (spread <= 12) OR sharp UI/text block
+			// with crisp identical pixel runs (>= 40% of 56 horizontal pairs).
+			if spread <= 12 || sameAdj >= 23 {
+				flatOrUI++
+			}
+		}
+	}
+	return float64(flatOrUI) / float64(total)
+}
+
+func encodeCodexImageAdaptive(out *bytes.Buffer, rgba *image.RGBA, format string) (string, error) {
+	if format == "jpeg" {
+		return "image/jpeg", jpeg.Encode(out, rgba, &jpeg.Options{Quality: codexImageJPEGQuality})
+	}
+	enc := png.Encoder{
+		CompressionLevel: png.BestCompression,
+		BufferPool:       &defaultCodexPNGBufferPool,
+	}
+	if !codexImageIsOpaque(rgba) {
+		return "image/png", enc.Encode(out, rgba)
+	}
+	// GIF and images with <=256 unique RGB colors always encode cleanly as lossless
+	// 8-bit paletted PNG without risking JPEG ringing or size inflation.
+	if pal, ok := codexTryLosslessPaletted256(rgba); ok {
+		return "image/png", enc.Encode(out, pal)
+	}
+	if format != "gif" && codexImageFlatOrUIBlockRatio(rgba) < codexImageFlatBlockThreshold {
+		return "image/jpeg", jpeg.Encode(out, rgba, &jpeg.Options{Quality: codexImageJPEGQuality})
+	}
+	paletted := codexQuantizeToPaletted256(rgba)
+	return "image/png", enc.Encode(out, paletted)
+}
+
+func codexTryLosslessPaletted256(rgba *image.RGBA) (*image.Paletted, bool) {
+	w, h := rgba.Rect.Dx(), rgba.Rect.Dy()
+	unique := make(map[uint32]uint8, 257)
+	for y := 0; y < h; y++ {
+		row := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		for x := 0; x < len(row); x += 4 {
+			key := uint32(row[x])<<16 | uint32(row[x+1])<<8 | uint32(row[x+2])
+			if _, ok := unique[key]; !ok {
+				if len(unique) >= 256 {
+					return nil, false
+				}
+				unique[key] = 0
+			}
+		}
+	}
+	if len(unique) == 0 {
+		return nil, false
+	}
+	keys := make([]uint32, 0, len(unique))
+	for k := range unique {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	pal := make(color.Palette, len(keys))
+	for i, k := range keys {
+		unique[k] = uint8(i)
+		pal[i] = color.RGBA{R: uint8(k >> 16), G: uint8(k >> 8), B: uint8(k), A: 255}
+	}
+	dst := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+	for y := 0; y < h; y++ {
+		srcRow := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+		for x := 0; x < w; x++ {
+			off := x * 4
+			key := uint32(srcRow[off])<<16 | uint32(srcRow[off+1])<<8 | uint32(srcRow[off+2])
+			dstRow[x] = unique[key]
+		}
+	}
+	return dst, true
+}
+
+type codexQuantBin struct {
+	idx     uint16
+	r, g, b uint8
+	count   uint32
+	sumR    uint64
+	sumG    uint64
+	sumB    uint64
+	weight  float64
+}
+
+type codexQuantBox struct {
+	bins        []codexQuantBin
+	minR, maxR  uint8
+	minG, maxG  uint8
+	minB, maxB  uint8
+	totalWeight float64
+}
+
+func (b *codexQuantBox) recompute() {
+	b.minR, b.minG, b.minB = 255, 255, 255
+	b.maxR, b.maxG, b.maxB = 0, 0, 0
+	b.totalWeight = 0
+	for i := range b.bins {
+		bin := b.bins[i]
+		if bin.r < b.minR {
+			b.minR = bin.r
+		}
+		if bin.r > b.maxR {
+			b.maxR = bin.r
+		}
+		if bin.g < b.minG {
+			b.minG = bin.g
+		}
+		if bin.g > b.maxG {
+			b.maxG = bin.g
+		}
+		if bin.b < b.minB {
+			b.minB = bin.b
+		}
+		if bin.b > b.maxB {
+			b.maxB = bin.b
+		}
+		b.totalWeight += bin.weight
+	}
+}
+
+func (b *codexQuantBox) maxRange() (int, int) {
+	rr := int(b.maxR - b.minR)
+	rg := int(b.maxG - b.minG)
+	rb := int(b.maxB - b.minB)
+	if rg >= rr && rg >= rb {
+		return rg, 1
+	}
+	if rr >= rb {
+		return rr, 0
+	}
+	return rb, 2
+}
+
+func (b *codexQuantBox) score() float64 {
+	if len(b.bins) <= 1 {
+		return 0
+	}
+	mr, _ := b.maxRange()
+	if mr == 0 {
+		return 0
+	}
+	return float64(mr*mr) * (1.0 + math.Log2(b.totalWeight+1.0))
+}
+
+// codexQuantizeToPaletted256 performs deterministic, zero-dither 8-bit 256-color
+// quantization with chroma and background-contrast weighting so sparse syntax
+// highlighting text (e.g. red/green code on dark IDE backgrounds) stays crisp.
+// Images with <= 256 unique RGB colors are encoded losslessly.
+func codexQuantizeToPaletted256(rgba *image.RGBA) *image.Paletted {
+	if pal, ok := codexTryLosslessPaletted256(rgba); ok {
+		return pal
+	}
+	w, h := rgba.Rect.Dx(), rgba.Rect.Dy()
+
+	// Build 15-bit RGB555 histogram with exact 8-bit centroids.
+	var counts [32768]uint32
+	var sumR, sumG, sumB [32768]uint64
+	for y := 0; y < h; y++ {
+		row := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		for x := 0; x < len(row); x += 4 {
+			r, g, b := row[x], row[x+1], row[x+2]
+			idx := (uint16(r>>3) << 10) | (uint16(g>>3) << 5) | uint16(b>>3)
+			counts[idx]++
+			sumR[idx] += uint64(r)
+			sumG[idx] += uint64(g)
+			sumB[idx] += uint64(b)
+		}
+	}
+
+	// Identify dominant background bin for foreground contrast weighting.
+	var bgIdx uint16
+	var bgCount uint32
+	nonEmpty := 0
+	for i := range counts {
+		if c := counts[i]; c > 0 {
+			nonEmpty++
+			if c > bgCount {
+				bgCount = c
+				bgIdx = uint16(i)
+			}
+		}
+	}
+	bgDenom := uint64(bgCount)
+	if bgDenom == 0 {
+		bgDenom = 1
+	}
+	bgR := int(sumR[bgIdx] / bgDenom)
+	bgG := int(sumG[bgIdx] / bgDenom)
+	bgB := int(sumB[bgIdx] / bgDenom)
+
+	bins := make([]codexQuantBin, 0, nonEmpty)
+	for i := range counts {
+		c := counts[i]
+		if c == 0 {
+			continue
+		}
+		r := uint8((sumR[i] + uint64(c)/2) / uint64(c))
+		g := uint8((sumG[i] + uint64(c)/2) / uint64(c))
+		b := uint8((sumB[i] + uint64(c)/2) / uint64(c))
+		chroma := max(int(r), max(int(g), int(b))) - min(int(r), min(int(g), int(b)))
+		bgDist := absInt(int(r)-bgR) + absInt(int(g)-bgG) + absInt(int(b)-bgB)
+		wt := math.Log2(float64(c)+1.0) * (1.0 + float64(chroma)/64.0 + float64(bgDist)/192.0)
+		bins = append(bins, codexQuantBin{
+			idx:    uint16(i),
+			r:      r,
+			g:      g,
+			b:      b,
+			count:  c,
+			sumR:   sumR[i],
+			sumG:   sumG[i],
+			sumB:   sumB[i],
+			weight: wt,
+		})
+	}
+
+	boxes := make([]codexQuantBox, 1, 256)
+	boxes[0] = codexQuantBox{bins: bins}
+	boxes[0].recompute()
+
+	for len(boxes) < 256 {
+		bestIdx := -1
+		bestScore := 0.0
+		for i := range boxes {
+			sc := boxes[i].score()
+			if sc > bestScore {
+				bestScore = sc
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		box := &boxes[bestIdx]
+		_, axis := box.maxRange()
+		slices.SortFunc(box.bins, func(a, b codexQuantBin) int {
+			var da, db uint8
+			switch axis {
+			case 0:
+				da, db = a.r, b.r
+			case 1:
+				da, db = a.g, b.g
+			default:
+				da, db = a.b, b.b
+			}
+			if da != db {
+				return int(da) - int(db)
+			}
+			return int(a.idx) - int(b.idx)
+		})
+		half := box.totalWeight / 2.0
+		acc := 0.0
+		split := 1
+		for i := 0; i < len(box.bins)-1; i++ {
+			acc += box.bins[i].weight
+			if acc >= half {
+				split = i + 1
+				break
+			}
+		}
+		right := codexQuantBox{bins: box.bins[split:]}
+		box.bins = box.bins[:split]
+		box.recompute()
+		right.recompute()
+		boxes = append(boxes, right)
+	}
+
+	palColors := make([]color.RGBA, 0, len(boxes))
+	for i := range boxes {
+		var sr, sg, sb, sc uint64
+		for _, bin := range boxes[i].bins {
+			sr += bin.sumR
+			sg += bin.sumG
+			sb += bin.sumB
+			sc += uint64(bin.count)
+		}
+		if sc == 0 {
+			continue
+		}
+		palColors = append(palColors, color.RGBA{
+			R: uint8((sr + sc/2) / sc),
+			G: uint8((sg + sc/2) / sc),
+			B: uint8((sb + sc/2) / sc),
+			A: 255,
+		})
+	}
+	slices.SortFunc(palColors, func(a, b color.RGBA) int {
+		ka := uint32(a.R)<<16 | uint32(a.G)<<8 | uint32(a.B)
+		kb := uint32(b.R)<<16 | uint32(b.G)<<8 | uint32(b.B)
+		if ka < kb {
+			return -1
+		}
+		if ka > kb {
+			return 1
+		}
+		return 0
+	})
+
+	pal := make(color.Palette, len(palColors))
+	for i, c := range palColors {
+		pal[i] = c
+	}
+
+	// Precompute RGB555 -> palette index LUT for non-empty bins only.
+	var lut [32768]uint8
+	for i := range counts {
+		if counts[i] == 0 {
+			continue
+		}
+		c := uint64(counts[i])
+		r := int((sumR[i] + c/2) / c)
+		g := int((sumG[i] + c/2) / c)
+		b := int((sumB[i] + c/2) / c)
+		best := 0
+		bestDist := math.MaxInt
+		for pi, pc := range palColors {
+			dr := r - int(pc.R)
+			dg := g - int(pc.G)
+			db := b - int(pc.B)
+			d := dr*dr + dg*dg + db*db
+			if d < bestDist {
+				bestDist = d
+				best = pi
+				if d == 0 {
+					break
+				}
+			}
+		}
+		lut[i] = uint8(best)
+	}
+
+	dst := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+	for y := 0; y < h; y++ {
+		srcRow := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+		for x := 0; x < w; x++ {
+			off := x * 4
+			idx := (uint16(srcRow[off]>>3) << 10) | (uint16(srcRow[off+1]>>3) << 5) | uint16(srcRow[off+2]>>3)
+			dstRow[x] = lut[idx]
+		}
+	}
+	return dst
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // codexTriangleResize scales src to w x h with a separable triangle (linear)

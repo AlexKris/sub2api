@@ -851,6 +851,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if c != nil {
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
+	if fittedFirst, fitted := fitOpenAICodexInlineImages(account, firstClientMessage); fitted {
+		firstClientMessage = fittedFirst
+	}
 	turnState, _ := s.resolveOpenAICodexTurnStateForAccount(c, account, nil, firstClientMessage)
 	if syncedFirst, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, firstClientMessage, true); len(syncedFirst) > 0 {
 		firstClientMessage = syncedFirst
@@ -1139,6 +1142,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			//     覆盖（Store(nil)），因为 OpenAI 上游对该帧实际不传
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
+				if fittedOut, fitted := fitOpenAICodexInlineImages(account, out); fitted {
+					out = fittedOut
+				}
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame)
 				_, actualModel := usageMeta.turnModels(requestModelForThisFrame)
 				SetOpsUpstreamModel(c, actualModel)

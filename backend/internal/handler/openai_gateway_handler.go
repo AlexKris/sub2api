@@ -784,6 +784,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var lastPolicyFailure compositePoolAttemptPolicyFailure
 	selectionCtx := c.Request.Context()
 	var (
+		codexImagesFitted   bool
+		codexFittedPoolBody []byte
+	)
+	var (
 		requestPayloadHashComputed bool
 		requestPayloadHashValue    string
 	)
@@ -1039,9 +1043,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// reasoning item（含耦合的 id/summary），避免非透传上游 400 拒绝 Kiro reasoning 形态。
 		// 池请求先按选中平台的渠道映射从 poolPolicyBody 派生本次 attempt 的
 		// channel-mapped body，再交给账号级 model_mapping（derive 内应用一次）。
-		attemptChannelBody := poolPolicyBody
+		attemptBaseBody := poolPolicyBody
+		codexImagesPreFitted := false
+		if account.UsesOpenAICodexProtocol() {
+			if !codexImagesFitted {
+				codexFittedPoolBody, _ = service.FitOpenAICodexInlineImages(account, poolPolicyBody)
+				codexImagesFitted = true
+			}
+			attemptBaseBody = codexFittedPoolBody
+			codexImagesPreFitted = true
+		}
+		attemptChannelBody := attemptBaseBody
 		if isPoolAttempt {
-			attemptChannelBody = openAIModelMappedBody(poolPolicyBody, attemptPolicy.Mapping.Mapped, attemptPolicy.Mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+			attemptChannelBody = openAIModelMappedBody(attemptBaseBody, attemptPolicy.Mapping.Mapped, attemptPolicy.Mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 		}
 		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, attemptChannelBody, account, &passthroughFailoverState)
 		result, err := func() (*service.OpenAIForwardResult, error) {
@@ -1050,11 +1064,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			// 池请求的 attempt 局部 ctx 携带选中平台：forward 内的渠道定价作用域
+			// 池请求的 attempt 局部 ctx 携带选中平台：forward 内渠道定价作用域
 			// 与计费 QuotaPlatform 都跟随实际平台，不写回 c.Request。
 			forwardCtx := c.Request.Context()
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
+			}
+			if codexImagesPreFitted {
+				forwardCtx = service.WithOpenAICodexImagesFitted(forwardCtx)
 			}
 			if switchCount > 0 {
 				forwardCtx = service.WithOpenAICodexWSSkipColdDial(forwardCtx)
