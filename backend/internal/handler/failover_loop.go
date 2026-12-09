@@ -50,9 +50,12 @@ const (
 	// transientCapacityMaxWallClock 限制瞬时过载跨池重试的整体墙钟预算，防止极端持续
 	// 过载下无限拉长单次请求；sleep 期间已释放账号并发槽位。
 	transientCapacityMaxWallClock = 120 * time.Second
-	// transientCapacityImageRescueMinElapsed 允许已至少扫完 1 整池且耗时达 60s 的慢请求
-	// 提前触发历史图片剥离兜底，避免大含图请求耗尽墙钟仍无纯文本救命轮。
-	transientCapacityImageRescueMinElapsed = 60 * time.Second
+	// transientCapacityImageRescueMinElapsed 允许首轮（Pass 0）已连续有至少 3 个不同账号
+	// 503 且耗时达 45s 的慢请求提前触发历史图片剥离兜底，给 90s 客户端留足纯文本出首字窗口。
+	transientCapacityImageRescueMinElapsed = 45 * time.Second
+	// transientCapacityImageRescuePass0MinFailedAccounts 要求 Pass 0 提前剥图前至少有 3 个不同账号
+	// 返回瞬时 503，确保 1-2 账号小池仍完整扫完首轮而不因单号偶发 503 过早剥图。
+	transientCapacityImageRescuePass0MinFailedAccounts = 3
 	// transientCapacityImageRescueGrace 在历史图片剥离成功减少 >=1 张图后追加最多 30s 墙钟宽限
 	// （默认总上限 150s），确保剥离后的纯文本救命轮至少能完成一整轮选号。
 	transientCapacityImageRescueGrace = 30 * time.Second
@@ -274,17 +277,19 @@ func (s *transientCapacityPassState) wallClockLimit() time.Duration {
 }
 
 // ShouldAttemptImageOverloadRescue reports whether the request/turn has entered
-// the last-chance overload rescue stage (at least 2 full pool passes failed, or
-// at least 1 full pool pass failed with >=60s elapsed) and has not yet attempted
-// historical image stripping.
+// the last-chance overload rescue stage (the initial full pool pass has failed,
+// or at least 3 distinct accounts have failed in Pass 0 with >=45s elapsed) and
+// has not yet attempted historical image stripping.
 func (s *transientCapacityPassState) ShouldAttemptImageOverloadRescue(failoverErr *service.UpstreamFailoverError) bool {
 	if s == nil || s.imageRescued || failoverErr == nil || !failoverErr.RequestScopedTransient {
 		return false
 	}
-	if s.passCount >= 2 {
+	if s.passCount >= 1 {
 		return true
 	}
-	return s.passCount >= 1 && !s.startedAt.IsZero() && s.now().Sub(s.startedAt) >= transientCapacityImageRescueMinElapsed
+	return len(s.failedIDs) >= transientCapacityImageRescuePass0MinFailedAccounts &&
+		!s.startedAt.IsZero() &&
+		s.now().Sub(s.startedAt) >= transientCapacityImageRescueMinElapsed
 }
 
 // MarkImageOverloadRescued marks the one-shot historical image rescue attempt
