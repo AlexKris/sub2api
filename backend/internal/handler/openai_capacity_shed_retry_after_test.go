@@ -326,3 +326,53 @@ func TestOpenAIGatewayHandlerResponses_StickyPoolPassFallsBackToDeferredAccountW
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, []int64{1, 2, 2}, attempts)
 }
+
+func TestOpenAIGatewayHandlerResponses_TransientFailoverPreservesStickyUntilAlternateSucceeds(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origDelays := transientCapacityPoolPassDelays
+	transientCapacityPoolPassDelays = [...]time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { transientCapacityPoolPassDelays = origDelays })
+
+	t.Run("all_attempts_503_keeps_original_sticky_binding", func(t *testing.T) {
+		repo := &dynamicSchedulableAccountRepo{accounts: newTwoOAuthAccounts()}
+		cache := &stickyWritebackCache{accountID: 1}
+		answers := make([]*http.Response, maxTransientCapacitySwitches+1)
+		for i := range answers {
+			answers[i] = capacityShedHTTPOverloadResponse("10")
+		}
+		upstream := newAstraProCapturedUpstream(answers...)
+		handler := newStickyOpenAIResponsesTestHandler(t, repo, cache, upstream)
+		c, rec := newAstraProFailoverContext(t, astraProRequestBody)
+		c.Request.Header.Set("session_id", "sticky-preserve-exhausted-sess")
+
+		handler.Responses(c)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Equal(t, int64(1), cache.accountID, "failed transient failover attempts must never overwrite original sticky account 1")
+	})
+
+	t.Run("alternate_account_success_updates_sticky_binding", func(t *testing.T) {
+		repo := &dynamicSchedulableAccountRepo{accounts: newTwoOAuthAccounts()}
+		cache := &stickyWritebackCache{accountID: 1}
+		var stickyDuringAcct2 int64
+		upstream := &callbackUpstream{
+			doFunc: func(_ *http.Request, accountID int64) (*http.Response, error) {
+				if accountID == 1 {
+					return capacityShedHTTPOverloadResponse("10"), nil
+				}
+				stickyDuringAcct2 = cache.accountID
+				return astra200(), nil
+			},
+		}
+		handler := newStickyOpenAIResponsesTestHandler(t, repo, cache, upstream)
+		c, rec := newAstraProFailoverContext(t, astraProRequestBody)
+		c.Request.Header.Set("session_id", "sticky-rebind-on-success-sess")
+
+		handler.Responses(c)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, int64(1), stickyDuringAcct2, "sticky binding must still point to account 1 before alternate account 2 succeeds")
+		require.Equal(t, int64(2), cache.accountID, "sticky binding should update to account 2 once account 2 succeeds")
+	})
+}

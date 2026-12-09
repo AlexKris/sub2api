@@ -4161,3 +4161,62 @@ func TestOpenAISelectionFilterStats_SummaryWithoutBreakdownIsUnchanged(t *testin
 	require.Equal(t, "pool=3, filtered: model_rate_limited=2 runtime_blocked=1, selection_order_empty", withExtra,
 		"the trailing stage marker must stay last when no breakdown exists")
 }
+
+func TestOpenAIAccountScheduler_ExcludedStickyAccountPreservesBindingDuringFailover(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(9001)
+	sessionHash := "sticky-failover-preserve"
+	accounts := []Account{
+		{
+			ID:          101,
+			Name:        "sticky-acct-1",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 4,
+			Priority:    1,
+		},
+		{
+			ID:          102,
+			Name:        "fallback-acct-2",
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 4,
+			Priority:    2,
+		},
+	}
+	cache := &schedulerTestGatewayCache{}
+	svc := &OpenAIGatewayService{
+		accountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cache:       cache,
+		cfg:         &config.Config{},
+	}
+	require.NoError(t, svc.BindStickySession(ctx, &groupID, sessionHash, 101))
+
+	scheduler := newDefaultOpenAIAccountScheduler(svc, newOpenAIAccountRuntimeStats())
+	selection, decision, err := scheduler.Select(ctx, OpenAIAccountScheduleRequest{
+		GroupID:         &groupID,
+		Platform:        PlatformOpenAI,
+		SessionHash:     sessionHash,
+		StickyAccountID: 101,
+		RequestedModel:  "gpt-5.4",
+		ExcludedIDs:     map[int64]struct{}{101: {}},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, int64(102), selection.Account.ID)
+	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+
+	boundID, err := svc.getStickySessionAccountID(ctx, &groupID, sessionHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(101), boundID, "skipping excluded sticky account during failover must not overwrite sticky binding")
+
+	// WithOpenAIPreserveStickyBinding also guards post-admission binding.
+	require.NoError(t, svc.BindStickySessionAfterProfitAdmission(WithOpenAIPreserveStickyBinding(ctx), &groupID, sessionHash, 102))
+	boundID, err = svc.getStickySessionAccountID(ctx, &groupID, sessionHash)
+	require.NoError(t, err)
+	require.Equal(t, int64(101), boundID)
+}

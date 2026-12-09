@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"math/rand/v2"
 	"net/http"
 	"time"
 
@@ -44,8 +45,13 @@ const (
 	// Handler 层只需短暂间隔后重新进入 Service 层即可。
 	singleAccountBackoffDelay = 2 * time.Second
 	// maxTransientCapacitySwitches 针对请求级瞬时过载（server_is_overloaded / slow_down）
-	// 扩大换号预算至 27 次（含首轮共 28 次尝试），配合整池快速多轮切换缓解突发 503。
+	// 扩大换号预算至 27 次（含首轮共 28 次尝试），配合整池多轮退避切换缓解突发 503。
 	maxTransientCapacitySwitches = 27
+	// transientCapacityMaxWallClock 限制瞬时过载跨池重试的整体墙钟预算，防止极端持续
+	// 过载下无限拉长单次请求；sleep 期间已释放账号并发槽位。
+	transientCapacityMaxWallClock = 120 * time.Second
+	// transientCapacityJitterRatio 为 Pass 间退避引入 ±20% 抖动以打散重试风暴。
+	transientCapacityJitterRatio = 0.20
 	// maxProfitVetoAttempts 单次请求内允许的分组利润门终检否决次数上限。
 	// 利润否决不产生上游请求，因此不会推进 SwitchCount；没有独立上限的话，
 	// 「选号 → 终检否决 → 重选」在候选池与账号快照短暂不一致时可以空转很久。
@@ -198,9 +204,9 @@ func effectiveSameAccountRetryLimit(failoverErr *service.UpstreamFailoverError, 
 }
 
 var transientCapacityPoolPassDelays = [...]time.Duration{
-	300 * time.Millisecond,
-	600 * time.Millisecond,
-	1000 * time.Millisecond,
+	500 * time.Millisecond,
+	1200 * time.Millisecond,
+	2500 * time.Millisecond,
 }
 
 func effectiveMaxAccountSwitches(baseMax int, failoverErr *service.UpstreamFailoverError) int {
@@ -232,17 +238,82 @@ type transientCapacityPassState struct {
 	passCount       int
 	lastFailedID    int64
 	deferredClearID int64
+	startedAt       time.Time
+	maxWallClock    time.Duration
+	nowFunc         func() time.Time
+	jitterFunc      func(time.Duration) time.Duration
+	sleepFunc       func(context.Context, time.Duration) bool
+}
+
+func (s *transientCapacityPassState) now() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (s *transientCapacityPassState) wallClockLimit() time.Duration {
+	if s != nil && s.maxWallClock > 0 {
+		return s.maxWallClock
+	}
+	return transientCapacityMaxWallClock
+}
+
+func applyTransientCapacityJitter(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	// Uniform jitter within [1 - ratio, 1 + ratio] (i.e. ±20%).
+	factor := 1.0 + (rand.Float64()*2.0-1.0)*transientCapacityJitterRatio
+	jittered := time.Duration(float64(base) * factor)
+	if jittered <= 0 {
+		return time.Nanosecond
+	}
+	return jittered
+}
+
+func (s *transientCapacityPassState) delayForPass(passIndex int) time.Duration {
+	base := transientCapacityPoolPassDelayFor(passIndex)
+	if s != nil && s.jitterFunc != nil {
+		return s.jitterFunc(base)
+	}
+	return applyTransientCapacityJitter(base)
+}
+
+func (s *transientCapacityPassState) sleep(ctx context.Context, d time.Duration) bool {
+	if s != nil && s.sleepFunc != nil {
+		return s.sleepFunc(ctx, d)
+	}
+	return sleepWithContext(ctx, d)
 }
 
 func (s *transientCapacityPassState) RecordFailure(accountID int64) {
 	if accountID <= 0 {
 		return
 	}
+	if s.startedAt.IsZero() {
+		s.startedAt = s.now()
+	}
 	if s.failedIDs == nil {
 		s.failedIDs = make(map[int64]struct{})
 	}
 	s.failedIDs[accountID] = struct{}{}
 	s.lastFailedID = accountID
+}
+
+// HasTransientFailure reports whether this request/turn has experienced at
+// least one request-scoped transient capacity failure.
+func (s *transientCapacityPassState) HasTransientFailure() bool {
+	return s != nil && !s.startedAt.IsZero()
+}
+
+// WallClockExhausted reports whether the cumulative transient-capacity retry
+// wall-clock budget has elapsed.
+func (s *transientCapacityPassState) WallClockExhausted() bool {
+	if s == nil || s.startedAt.IsZero() {
+		return false
+	}
+	return s.now().Sub(s.startedAt) >= s.wallClockLimit()
 }
 
 // ReleaseDeferred removes the deferred pass-boundary exclusion from
@@ -261,12 +332,13 @@ func (s *transientCapacityPassState) Reset() {
 	clear(s.failedIDs)
 	s.lastFailedID = 0
 	s.deferredClearID = 0
+	s.startedAt = time.Time{}
 }
 
 // RetryPoolPass clears only transient capacity-shed exclusions once every
 // candidate account in the pool has been tried, allowing remaining switch
-// budget to run additional fast passes without overriding permanent exclusions
-// (e.g. profit veto).
+// budget to run additional passes without overriding permanent exclusions
+// (e.g. profit veto) and bounded by the wall-clock retry budget.
 func (s *transientCapacityPassState) RetryPoolPass(
 	ctx context.Context,
 	failedAccountIDs map[int64]struct{},
@@ -278,7 +350,17 @@ func (s *transientCapacityPassState) RetryPoolPass(
 	if len(s.failedIDs) == 0 || lastFailoverErr == nil || !lastFailoverErr.RequestScopedTransient || switchCount > effectiveMax {
 		return false, false
 	}
-	if !sleepWithContext(ctx, transientCapacityPoolPassDelayFor(s.passCount)) {
+	if s.WallClockExhausted() {
+		return false, false
+	}
+	delay := s.delayForPass(s.passCount)
+	if !s.startedAt.IsZero() {
+		remaining := s.wallClockLimit() - s.now().Sub(s.startedAt)
+		if remaining <= 0 || delay >= remaining {
+			return false, false
+		}
+	}
+	if !s.sleep(ctx, delay) {
 		return false, true
 	}
 	s.passCount++
