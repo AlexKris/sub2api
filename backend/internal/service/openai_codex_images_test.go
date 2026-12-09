@@ -764,3 +764,243 @@ func TestOpenAIWSV2Passthrough_FitsInlineImagesOnFirstAndFollowUpFrames(t *testi
 		t.Fatal("timed out waiting for passthrough handler exit")
 	}
 }
+
+func TestStripOpenAICodexHistoricalImagesForOverloadRescue(t *testing.T) {
+	oauthAcct := &Account{ID: 77, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	apiKeyAcct := &Account{ID: 78, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+
+	const (
+		img1URL          = "data:image/png;base64,AAAA_IMG_1_HISTORICAL"
+		img2URL          = "data:image/png;base64,BBBB_IMG_2_UNSEEN_NEW"
+		img3URL          = "data:image/jpeg;base64,CCCC_IMG_3_TOOL_HISTORICAL"
+		encryptedPayload = "gAAAAABnEncryptedReasoningBlob+/=XYZ1234567890"
+	)
+
+	t.Run("turn1_no_model_output_preserves_user_image", func(t *testing.T) {
+		body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"read this"},{"type":"input_image","image_url":%q,"detail":"high"}]}]}`, img1URL))
+		orig := append([]byte(nil), body...)
+
+		out, stripped, changed := StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, body)
+		require.False(t, changed)
+		require.Zero(t, stripped)
+		require.Equal(t, orig, out)
+		require.Equal(t, orig, body)
+	})
+
+	t.Run("preserves_unseen_tool_screenshot_after_function_call", func(t *testing.T) {
+		body := []byte(fmt.Sprintf(
+			`{"model":"gpt-5.4","input":[`+
+				`{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect"},{"type":"input_image","image_url":%q}]},`+
+				`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]},`+
+				`{"type":"function_call","call_id":"call_1","name":"screenshot","arguments":"{}"},`+
+				`{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"new capture"},{"type":"input_image","image_url":%q}]}`+
+				`]}`,
+			img1URL, img2URL,
+		))
+		orig := append([]byte(nil), body...)
+
+		out, stripped, changed := StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, body)
+		require.True(t, changed)
+		require.Equal(t, 1, stripped)
+		require.True(t, gjson.ValidBytes(out))
+		require.Equal(t, orig, body, "input slice must never be mutated in place")
+
+		require.Equal(t, "input_text", gjson.GetBytes(out, "input.0.content.1.type").String())
+		require.Contains(t, gjson.GetBytes(out, "input.0.content.1.text").String(), "earlier image omitted")
+		require.Equal(t, "input_image", gjson.GetBytes(out, "input.3.output.1.type").String())
+		require.Equal(t, img2URL, gjson.GetBytes(out, "input.3.output.1.image_url").String())
+	})
+
+	t.Run("preserves_latest_user_turn_new_image", func(t *testing.T) {
+		body := []byte(fmt.Sprintf(
+			`{"model":"gpt-5.4","input":[`+
+				`{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]},`+
+				`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saw img1"}]},`+
+				`{"type":"message","role":"user","content":[{"type":"input_text","text":"now look at img2"},{"type":"input_image","image_url":%q}]}`+
+				`]}`,
+			img1URL, img2URL,
+		))
+
+		out, stripped, changed := StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, body)
+		require.True(t, changed)
+		require.Equal(t, 1, stripped)
+		require.True(t, gjson.ValidBytes(out))
+		require.Equal(t, "input_text", gjson.GetBytes(out, "input.0.content.0.type").String())
+		require.Equal(t, "input_image", gjson.GetBytes(out, "input.2.content.1.type").String())
+		require.Equal(t, img2URL, gjson.GetBytes(out, "input.2.content.1.image_url").String())
+	})
+
+	t.Run("text_only_followup_strips_historical_image_and_keeps_encrypted_content_exact", func(t *testing.T) {
+		reasoningItem := fmt.Sprintf(`{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"s"}],"encrypted_content":%q}`, encryptedPayload)
+		body := []byte(fmt.Sprintf(
+			`{"model":"gpt-5.4","store":false,"input":[`+
+				`{"type":"message","role":"user","content":[{"type":"input_text","text":"parse table"},{"type":"input_image","image_url":%q,"detail":"original"}]},`+
+				`%s,`+
+				`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"found 14 items"}]},`+
+				`{"type":"function_call","call_id":"call_skill","name":"run_skill","arguments":"{\"n\":14}"},`+
+				`{"type":"function_call_output","call_id":"call_skill","output":"skill completed ok"}`+
+				`]}`,
+			img1URL, reasoningItem,
+		))
+		orig := append([]byte(nil), body...)
+
+		out, stripped, changed := StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, body)
+		require.True(t, changed)
+		require.Equal(t, 1, stripped)
+		require.True(t, gjson.ValidBytes(out))
+		require.Equal(t, orig, body, "input slice must never be mutated in place")
+		require.NotContains(t, string(out), "input_image")
+		require.Contains(t, string(out), reasoningItem, "reasoning item with encrypted_content must stay byte-for-byte identical")
+		require.Equal(t, "input_text", gjson.GetBytes(out, "input.0.content.1.type").String())
+		require.Equal(t, "[earlier image omitted due to upstream capacity overload; if you need visual details not already stated in prior messages, ask the user to re-attach the image instead of guessing]", gjson.GetBytes(out, "input.0.content.1.text").String())
+		require.Equal(t, "skill completed ok", gjson.GetBytes(out, "input.4.output").String())
+	})
+
+	t.Run("custom_tool_call_strips_earlier_user_and_tool_images_but_keeps_later_output", func(t *testing.T) {
+		body := []byte(fmt.Sprintf(
+			`{"model":"gpt-5.4","input":[`+
+				`{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]},`+
+				`{"type":"function_call","call_id":"c1","name":"tool1","arguments":"{}"},`+
+				`{"type":"function_call_output","call_id":"c1","output":[{"type":"input_image","image_url":%q}]},`+
+				`{"type":"custom_tool_call","call_id":"c2","name":"tool2","input":"go"},`+
+				`{"type":"custom_tool_call_output","call_id":"c2","output":[{"type":"input_image","image_url":%q}]}`+
+				`]}`,
+			img1URL, img3URL, img2URL,
+		))
+
+		out, stripped, changed := StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, body)
+		require.True(t, changed)
+		require.Equal(t, 2, stripped)
+		require.True(t, gjson.ValidBytes(out))
+		require.Equal(t, "input_text", gjson.GetBytes(out, "input.0.content.0.type").String())
+		require.Equal(t, "input_text", gjson.GetBytes(out, "input.2.output.0.type").String())
+		require.Equal(t, "input_image", gjson.GetBytes(out, "input.4.output.0.type").String())
+		require.Equal(t, img2URL, gjson.GetBytes(out, "input.4.output.0.image_url").String())
+	})
+
+	t.Run("non_codex_nil_malformed_and_no_image_are_noops", func(t *testing.T) {
+		validWithHistImg := []byte(fmt.Sprintf(
+			`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}`,
+			img1URL,
+		))
+		out, stripped, changed := StripOpenAICodexHistoricalImagesForOverloadRescue(apiKeyAcct, validWithHistImg)
+		require.False(t, changed)
+		require.Zero(t, stripped)
+		require.Equal(t, validWithHistImg, out)
+
+		out, stripped, changed = StripOpenAICodexHistoricalImagesForOverloadRescue(nil, validWithHistImg)
+		require.False(t, changed)
+		require.Zero(t, stripped)
+		require.Equal(t, validWithHistImg, out)
+
+		malformed := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"x"}]},{"role":"assistant"`)
+		out, stripped, changed = StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, malformed)
+		require.False(t, changed)
+		require.Zero(t, stripped)
+		require.Equal(t, malformed, out)
+
+		textOnly := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"}]}`)
+		out, stripped, changed = StripOpenAICodexHistoricalImagesForOverloadRescue(oauthAcct, textOnly)
+		require.False(t, changed)
+		require.Zero(t, stripped)
+		require.Equal(t, textOnly, out)
+	})
+}
+
+func TestOpenAIWSV2Passthrough_SkipsFirstFrameFitWhenAlreadyFittedInContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	defaultCodexImageFitCache.reset()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	account := &Account{
+		ID:          9012,
+		Name:        "oauth-ws-passthrough-img-skip",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-ws-img-skip"},
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"openai_oauth_responses_websockets_v2_mode":    OpenAIWSIngressModePassthrough,
+		},
+	}
+
+	serverErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		conn.SetReadLimit(16 << 20)
+
+		_, firstMessage, readErr := ReadOpenAIWSClientMessage(
+			ctx, conn, 3*time.Second, coderws.StatusPolicyViolation, "missing first",
+		)
+		if readErr != nil {
+			serverErr <- readErr
+			return
+		}
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		req := r.Clone(ctx)
+		req.Header = req.Header.Clone()
+		ginCtx.Request = req
+		// Mark ctx as already fitted (simulating handler-level WS pre-fit reuse across failover).
+		serverErr <- svc.ProxyResponsesWebSocketFromClient(WithOpenAICodexImagesFitted(ctx), ginCtx, conn, account, "tok-oauth", firstMessage, nil)
+	}))
+	defer server.Close()
+
+	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &coderws.DialOptions{
+		HTTPHeader: http.Header{"User-Agent": []string{"codex_cli_rs/0.167.0"}},
+	})
+	require.NoError(t, err)
+	defer func() { _ = client.CloseNow() }()
+	client.SetReadLimit(16 << 20)
+
+	imgURL1 := makeTestPNGDataURL(t, 640, 480)
+	imgURL2 := makeTestPNGDataURL(t, 660, 480)
+	beforeRefits := codexImageRefitCount.Load()
+
+	// Turn 1: ctx carries WithOpenAICodexImagesFitted, so first frame must skip refit.
+	turn1 := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, imgURL1)
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(turn1)))
+
+	sent1 := <-upstream.writes
+	require.Equal(t, imgURL1, gjson.GetBytes(sent1, "input.0.content.0.image_url").String(), "first frame must skip re-fitting when ctx has WithOpenAICodexImagesFitted")
+	require.Equal(t, beforeRefits, codexImageRefitCount.Load())
+
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_skip_1","model":"gpt-5.4","output":[],"usage":{"input_tokens":5,"output_tokens":2}}}`)
+	_, ev1, err := client.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(ev1, "type").String())
+
+	// Turn 2: follow-up client frames must STILL be fitted.
+	turn2 := fmt.Sprintf(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_skip_1","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":%q}]}]}`, imgURL2)
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(turn2)))
+
+	sent2 := <-upstream.writes
+	require.Less(t, len(sent2), len(turn2), "follow-up frame must still be fitted")
+	require.Equal(t, beforeRefits+1, codexImageRefitCount.Load())
+
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_skip_2","model":"gpt-5.4","output":[],"usage":{"input_tokens":5,"output_tokens":2}}}`)
+	_, ev2, err := client.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(ev2, "type").String())
+
+	_ = client.Close(coderws.StatusNormalClosure, "done")
+	select {
+	case <-serverErr:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for passthrough handler exit")
+	}
+}

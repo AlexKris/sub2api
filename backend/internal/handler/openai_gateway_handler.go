@@ -182,6 +182,44 @@ type grokMediaEligibilityProber interface {
 	ProbeMediaEligibility(ctx context.Context, accountID int64) (bool, string, error)
 }
 
+func (h *OpenAIGatewayHandler) codexImageOverloadRescueEnabled() bool {
+	if h != nil && h.cfg != nil {
+		return h.cfg.Gateway.CodexImageOverloadRescueEnabled
+	}
+	return true
+}
+
+func (h *OpenAIGatewayHandler) tryOpenAICodexImageOverloadRescue(
+	passState *transientCapacityPassState,
+	failoverErr *service.UpstreamFailoverError,
+	account *service.Account,
+	body []byte,
+	path string,
+) ([]byte, bool) {
+	if !h.codexImageOverloadRescueEnabled() || account == nil || !account.UsesOpenAICodexProtocol() {
+		return body, false
+	}
+	if !passState.ShouldAttemptImageOverloadRescue(failoverErr) {
+		return body, false
+	}
+	beforeBytes := len(body)
+	rescued, stripped, changed := service.StripOpenAICodexHistoricalImagesForOverloadRescue(account, body)
+	passState.MarkImageOverloadRescued(stripped)
+	if !changed || stripped <= 0 {
+		return body, false
+	}
+	logger.LegacyPrintf(
+		"service.openai_gateway",
+		"[OpenAI] codex_image_overload_rescue path=%s stripped_images=%d before_bytes=%d after_bytes=%d pass=%d",
+		path,
+		stripped,
+		beforeBytes,
+		len(rescued),
+		passState.passCount,
+	)
+	return rescued, true
+}
+
 const maxOpenAIFirstOutputTimeoutSwitches = 1
 
 func openAIForwardSucceededForScheduling(result *service.OpenAIForwardResult) bool {
@@ -757,6 +795,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
+	var lastCodexFailoverAccount *service.Account
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
 
@@ -868,6 +907,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				if retryPass, canceled := transientCapacityPass.RetryPoolPass(c.Request.Context(), failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 					return
 				} else if retryPass {
+					if rescued, ok := h.tryOpenAICodexImageOverloadRescue(&transientCapacityPass, lastFailoverErr, lastCodexFailoverAccount, forwardBody, "http"); ok {
+						forwardBody = rescued
+						codexImagesFitted = false
+						codexFittedPoolBody = nil
+					}
 					continue
 				}
 				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
@@ -1231,6 +1275,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					failedAccountIDs[account.ID] = struct{}{}
 					if failoverErr.RequestScopedTransient {
 						transientCapacityPass.RecordFailure(account.ID)
+						if account.UsesOpenAICodexProtocol() {
+							lastCodexFailoverAccount = account
+						}
+						if rescued, ok := h.tryOpenAICodexImageOverloadRescue(&transientCapacityPass, failoverErr, lastCodexFailoverAccount, forwardBody, "http"); ok {
+							forwardBody = rescued
+							codexImagesFitted = false
+							codexFittedPoolBody = nil
+						}
 					}
 					lastFailoverErr = failoverErr
 					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
@@ -3396,8 +3448,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
+	var lastCodexFailoverAccount *service.Account
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
+	wsAttemptCodexImagesFitted := false
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) {
 			return false
@@ -3436,6 +3490,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		failedAccountIDs[account.ID] = struct{}{}
 		if failoverErr.RequestScopedTransient {
 			transientCapacityPass.RecordFailure(account.ID)
+			if account.UsesOpenAICodexProtocol() {
+				lastCodexFailoverAccount = account
+			}
+			if rescued, ok := h.tryOpenAICodexImageOverloadRescue(&transientCapacityPass, failoverErr, lastCodexFailoverAccount, wsAttemptMessage, "ws"); ok {
+				wsAttemptMessage = rescued
+				wsAttemptCodexImagesFitted = false
+			}
 		}
 		lastFailoverErr = failoverErr
 		effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
@@ -3531,6 +3592,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if retryPass, canceled := transientCapacityPass.RetryPoolPass(ctx, failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 					return
 				} else if retryPass {
+					if rescued, ok := h.tryOpenAICodexImageOverloadRescue(&transientCapacityPass, lastFailoverErr, lastCodexFailoverAccount, wsAttemptMessage, "ws"); ok {
+						wsAttemptMessage = rescued
+						wsAttemptCodexImagesFitted = false
+					}
 					continue
 				}
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
@@ -3547,6 +3612,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if retryPass, canceled := transientCapacityPass.RetryPoolPass(ctx, failedAccountIDs, lastFailoverErr, switchCount, maxAccountSwitches); canceled {
 					return
 				} else if retryPass {
+					if rescued, ok := h.tryOpenAICodexImageOverloadRescue(&transientCapacityPass, lastFailoverErr, lastCodexFailoverAccount, wsAttemptMessage, "ws"); ok {
+						wsAttemptMessage = rescued
+						wsAttemptCodexImagesFitted = false
+					}
 					continue
 				}
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
@@ -3986,7 +4055,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					clear(failedAccountIDs)
 					clear(sameAccountRetryCount)
 					lastFailoverErr = nil
+					lastCodexFailoverAccount = nil
 					oauth429FailoverState = service.OpenAIOAuth429FailoverState{}
+					wsAttemptCodexImagesFitted = false
 				}
 				if turnErr != nil {
 					if result == nil || result.ImageCount <= 0 {
@@ -4062,6 +4133,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 		// WebSocket 首包可能很大，hash 必须在 hooks 外算成字符串，避免 AfterTurn 闭包保活请求体。
 		requestPayloadHash = service.HashUsageRequestPayload(wsFirstMessage)
+		if account.UsesOpenAICodexProtocol() {
+			if !wsAttemptCodexImagesFitted {
+				if fittedMsg, fitted := service.FitOpenAICodexInlineImages(account, wsAttemptMessage); fitted {
+					wsAttemptMessage = fittedMsg
+				}
+				wsAttemptCodexImagesFitted = true
+			}
+			wsFirstMessage = wsAttemptMessage
+		}
 		// Arm session preemption on the outer connection ctx (not wsAttemptCtx) so
 		// failover retries inherit the preemption key and never self-preempt the
 		// same client wsConn, while keeping ResolvedTargetPlatform scoped strictly
@@ -4079,7 +4159,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		for {
-			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
+			wsProxyCtx := wsAttemptCtx
+			if wsAttemptCodexImagesFitted && account.UsesOpenAICodexProtocol() {
+				wsProxyCtx = service.WithOpenAICodexImagesFitted(wsProxyCtx)
+			}
+			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsProxyCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if err == nil {
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
 				return
@@ -4099,6 +4183,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				wsAttemptMessage = nextAttemptMessage
 				if retryCurrentTurn {
+					wsAttemptCodexImagesFitted = false
 					previousResponseID = ""
 					retryModPayload := retryPayload
 					if len(retryModPayload) == 0 {

@@ -76,6 +76,125 @@ func FitOpenAICodexInlineImages(account *Account, body []byte) ([]byte, bool) {
 	return fitOpenAICodexInlineImages(account, body)
 }
 
+const codexHistoricalImageOmittedReplacement = `{"type":"input_text","text":"[earlier image omitted due to upstream capacity overload; if you need visual details not already stated in prior messages, ask the user to re-attach the image instead of guessing]"}`
+
+type codexHistoricalImageSpan struct {
+	at, end int
+}
+
+// StripOpenAICodexHistoricalImagesForOverloadRescue replaces input_image blocks
+// from turns strictly prior to the latest model output (assistant message,
+// function_call, or custom_tool_call) with a valid input_text placeholder.
+//
+// Turn 1 requests (no prior model output) and unseen images in the latest user
+// message or latest tool output (index > lastModelOutputIndex) are preserved
+// untouched. Replacement splices only the matched JSON object spans so the rest
+// of the payload (including encrypted_content) remains byte-for-byte identical,
+// and never mutates the input slice.
+func StripOpenAICodexHistoricalImagesForOverloadRescue(account *Account, body []byte) (out []byte, stripped int, changed bool) {
+	if account == nil || !account.UsesOpenAICodexProtocol() || len(body) == 0 || !bytes.Contains(body, codexInputImageNeedle) {
+		return body, 0, false
+	}
+	if !gjson.ValidBytes(body) {
+		return body, 0, false
+	}
+	input := gjson.Get(openAIWSPayloadStringView(body), "input")
+	if !input.Exists() || !input.IsArray() {
+		return body, 0, false
+	}
+
+	var items []gjson.Result
+	lastModelOutputIndex := -1
+	input.ForEach(func(_, item gjson.Result) bool {
+		idx := len(items)
+		items = append(items, item)
+		if !item.IsObject() {
+			return true
+		}
+		var role, typ string
+		item.ForEach(func(k, v gjson.Result) bool {
+			switch k.Str {
+			case "role":
+				if role == "" {
+					role = v.String()
+				}
+			case "type":
+				if typ == "" {
+					typ = v.String()
+				}
+			}
+			return role == "" || typ == ""
+		})
+		if role == "assistant" || typ == "function_call" || typ == "custom_tool_call" {
+			lastModelOutputIndex = idx
+		}
+		return true
+	})
+	if lastModelOutputIndex <= 0 {
+		return body, 0, false
+	}
+
+	var spans []codexHistoricalImageSpan
+	for i := 0; i < lastModelOutputIndex; i++ {
+		item := items[i]
+		if !strings.Contains(item.Raw, "input_image") {
+			continue
+		}
+		item.ForEach(func(key, parts gjson.Result) bool {
+			if (key.Str != "content" && key.Str != "output") || !parts.IsArray() {
+				return true
+			}
+			parts.ForEach(func(_, part gjson.Result) bool {
+				if !part.IsObject() {
+					return true
+				}
+				var kind gjson.Result
+				part.ForEach(func(k, v gjson.Result) bool {
+					if k.Str == "type" && !kind.Exists() {
+						kind = v
+						return false
+					}
+					return true
+				})
+				if kind.String() != "input_image" {
+					return true
+				}
+				end := part.Index + len(part.Raw)
+				if part.Index <= 0 || end > len(body) || string(body[part.Index:end]) != part.Raw {
+					return true
+				}
+				spans = append(spans, codexHistoricalImageSpan{at: part.Index, end: end})
+				return true
+			})
+			return true
+		})
+	}
+	if len(spans) == 0 {
+		return body, 0, false
+	}
+
+	slices.SortFunc(spans, func(a, b codexHistoricalImageSpan) int { return a.at - b.at })
+	var buf bytes.Buffer
+	last := 0
+	for _, s := range spans {
+		if s.at < last {
+			continue
+		}
+		if stripped == 0 {
+			buf.Grow(len(body))
+		}
+		_, _ = buf.Write(body[last:s.at])
+		_, _ = buf.WriteString(codexHistoricalImageOmittedReplacement)
+		last = s.end
+		stripped++
+	}
+	if stripped == 0 {
+		return body, 0, false
+	}
+	_, _ = buf.Write(body[last:])
+	return buf.Bytes(), stripped, true
+}
+
 type codexPNGBufferPool struct {
 	pool sync.Pool
 }

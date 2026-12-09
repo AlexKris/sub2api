@@ -541,8 +541,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			)
 		}
 		normalized = policyApplied
-		if fittedBody, fitted := fitOpenAICodexInlineImages(account, normalized); fitted {
-			normalized = fittedBody
+		if turn > 1 || !IsOpenAICodexImagesFitted(ctx) {
+			if fittedBody, fitted := fitOpenAICodexInlineImages(account, normalized); fitted {
+				normalized = fittedBody
+			}
 		}
 		ingressSessionOriginalModel = originalModel
 

@@ -872,8 +872,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 	if c != nil {
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
-	if fittedFirst, fitted := fitOpenAICodexInlineImages(account, firstClientMessage); fitted {
-		firstClientMessage = fittedFirst
+	if !IsOpenAICodexImagesFitted(ctx) {
+		if fittedFirst, fitted := fitOpenAICodexInlineImages(account, firstClientMessage); fitted {
+			firstClientMessage = fittedFirst
+		}
 	}
 	turnState, _ := s.resolveOpenAICodexTurnStateForAccount(c, account, nil, firstClientMessage)
 	if syncedFirst, _, _ := s.syncOpenAICodexTurnStateClientMetadata(c, account, firstClientMessage, true); len(syncedFirst) > 0 {
