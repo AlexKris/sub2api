@@ -34,10 +34,10 @@ const (
 )
 
 type openAISkipCodexWSTransportCtxKey struct{}
+type openAICodexWSSkipColdDialCtxKey struct{}
 
 // WithOpenAISkipCodexWSTransport bypasses transparent HTTP->WS auto-upgrade
-// for the request so failover retries reuse warm HTTP/2 connections instead of
-// paying a cold WebSocket handshake per attempt.
+// completely (used by HTTP-bridge paths that must stay on HTTP).
 func WithOpenAISkipCodexWSTransport(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -46,12 +46,32 @@ func WithOpenAISkipCodexWSTransport(ctx context.Context) context.Context {
 }
 
 // IsOpenAISkipCodexWSTransport reports whether ctx bypasses transparent
-// HTTP->WS auto-upgrade.
+// HTTP->WS auto-upgrade completely.
 func IsOpenAISkipCodexWSTransport(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
 	v, _ := ctx.Value(openAISkipCodexWSTransportCtxKey{}).(bool)
+	return v
+}
+
+// WithOpenAICodexWSSkipColdDial allows reusing an already-kept warm WebSocket
+// for the target (account, session), while skipping cold WebSocket dials so
+// failover retries fall straight through to warm HTTP/2 + zstd on cache miss.
+func WithOpenAICodexWSSkipColdDial(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAICodexWSSkipColdDialCtxKey{}, true)
+}
+
+// IsOpenAICodexWSSkipColdDial reports whether ctx skips cold WebSocket dials
+// while still allowing reuse of an already-kept warm WebSocket.
+func IsOpenAICodexWSSkipColdDial(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(openAICodexWSSkipColdDialCtxKey{}).(bool)
 	return v
 }
 
@@ -495,11 +515,39 @@ func (t *openAICodexWSTransport) putKept(k *keptCodexWSSocket) {
 	}
 }
 
+func (t *openAICodexWSTransport) hasKeptForAccount(accountID int64) bool {
+	if t == nil || accountID <= 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, entry := range t.kept {
+		if entry != nil && entry.accountID == accountID && entry.conn != nil && !entry.conn.isClosed() {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *openAICodexWSTransport) hasKept(key string) bool {
+	if t == nil || key == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := t.kept[key]
+	return entry != nil && entry.conn != nil && !entry.conn.isClosed()
+}
+
 func (t *openAICodexWSTransport) roundTrip(
 	req *http.Request,
 	proxyURL string,
 	account *Account,
 ) (*http.Response, bool, error) {
+	skipColdDial := IsOpenAICodexWSSkipColdDial(req.Context())
+	if skipColdDial && !t.hasKeptForAccount(account.ID) {
+		return nil, false, nil
+	}
 	if t.isDialShunned(account.ID) {
 		return nil, false, nil
 	}
@@ -518,10 +566,13 @@ func (t *openAICodexWSTransport) roundTrip(
 		return nil, false, nil
 	}
 
+	sessionKey := resolveCodexWSTransportSessionKey(account.ID, req.Header, rawBody)
+	if skipColdDial && (sessionKey == "" || !t.hasKept(sessionKey)) {
+		return nil, false, nil
+	}
+
 	payloadBody := attachCodexWSHeaderClientMetadata(rawBody, req.Header)
 	fullMsg := wrapCodexWSCreateMessage(payloadBody)
-
-	sessionKey := resolveCodexWSTransportSessionKey(account.ID, req.Header, rawBody)
 	var shape *codexWSTurnShape
 	missReason := "none"
 	missDetail := ""
@@ -577,7 +628,7 @@ func (t *openAICodexWSTransport) roundTrip(
 		}
 	}
 
-	if t.isTooBigShunned(account.ID, len(fullMsg)) {
+	if skipColdDial || t.isTooBigShunned(account.ID, len(fullMsg)) {
 		return nil, false, nil
 	}
 
@@ -1020,7 +1071,13 @@ func resolveCodexWSTransportSessionKey(accountID int64, headers http.Header, bod
 	}
 	id := strings.TrimSpace(headers.Get("session_id"))
 	if id == "" {
+		id = strings.TrimSpace(headers.Get("session-id"))
+	}
+	if id == "" {
 		id = strings.TrimSpace(headers.Get("conversation_id"))
+	}
+	if id == "" {
+		id = strings.TrimSpace(headers.Get("thread-id"))
 	}
 	if id == "" {
 		id = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())

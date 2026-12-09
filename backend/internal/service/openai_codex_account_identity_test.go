@@ -296,3 +296,70 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexHyphenatedSessionAndThreadHeadersIsolatedOnHTTPAndPassthrough(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &OpenAIGatewayService{}
+	body := []byte(`{"model":"gpt-5.6-codex","stream":true,"input":[{"type":"message","role":"user","content":"hi"}]}`)
+
+	newCtx := func(sessionVal, threadVal string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		c.Set("api_key", &APIKey{ID: 88})
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.167.0")
+		if sessionVal != "" {
+			c.Request.Header.Set("session-id", sessionVal)
+		}
+		if threadVal != "" {
+			c.Request.Header.Set("thread-id", threadVal)
+		}
+		return c
+	}
+
+	build := func(passthrough bool, account *Account, sessionVal, threadVal string) http.Header {
+		t.Helper()
+		c := newCtx(sessionVal, threadVal)
+		var (
+			req *http.Request
+			err error
+		)
+		if passthrough {
+			req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "oauth-token")
+		} else {
+			req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "oauth-token", true, "", true)
+		}
+		require.NoError(t, err)
+		return req.Header
+	}
+
+	for _, passthrough := range []bool{false, true} {
+		t.Run(map[bool]string{false: "transformed", true: "passthrough"}[passthrough], func(t *testing.T) {
+			acctA := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "chatgpt-acct-a"}}
+			acctB := &Account{ID: 19, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "chatgpt-acct-b"}}
+
+			hdrA1 := build(passthrough, acctA, "cli-session-raw", "cli-thread-raw")
+			hdrA2 := build(passthrough, acctA, "cli-session-raw", "cli-thread-raw")
+			hdrB := build(passthrough, acctB, "cli-session-raw", "cli-thread-raw")
+
+			for _, name := range []string{"session-id", "thread-id"} {
+				require.NotEmpty(t, hdrA1.Get(name), name)
+				require.NotContains(t, hdrA1.Get(name), "cli-", "raw client %s must never leak upstream", name)
+				require.Equal(t, hdrA1.Get(name), hdrA2.Get(name), "same account must keep stable %s", name)
+				require.NotEqual(t, hdrA1.Get(name), hdrB.Get(name), "account failover must isolate %s", name)
+			}
+
+			// OAuth account without chatgpt_account_id / seed (empty namespace) must still isolate raw values.
+			acctNoNS := &Account{ID: 23, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{}}
+			hdrNoNS := build(passthrough, acctNoNS, "cli-session-raw", "cli-thread-raw")
+			require.NotEmpty(t, hdrNoNS.Get("session-id"))
+			require.NotEmpty(t, hdrNoNS.Get("thread-id"))
+			require.NotEqual(t, "cli-session-raw", hdrNoNS.Get("session-id"))
+			require.NotEqual(t, "cli-thread-raw", hdrNoNS.Get("thread-id"))
+
+			// Whitespace-only headers are stripped cleanly.
+			hdrBlank := build(passthrough, acctA, "   ", "\t")
+			require.Empty(t, hdrBlank.Get("session-id"))
+			require.Empty(t, hdrBlank.Get("thread-id"))
+		})
+	}
+}

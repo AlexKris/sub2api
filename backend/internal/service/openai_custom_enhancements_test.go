@@ -1552,3 +1552,133 @@ func TestCodexWSTransport_SkipContextBypassesDialEvenAfterDetach(t *testing.T) {
 	require.Equal(t, int32(0), dialCount.Load(), "failover retry with skip-WS context must never dial a cold WS")
 	require.Equal(t, int32(1), httpCalls.Load(), "failover retry must go directly to HTTP upstream")
 }
+
+func TestCodexWSTransport_SkipColdDialReusesWarmSocketAndSkipsNoKept(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	wsConn1 := &openAIWSCaptureConn{
+		events: [][]byte{
+			// Turn 1 (warm-up dial with switchCount==0)
+			[]byte(`{"type":"response.created","response":{"id":"resp_warm_1","status":"in_progress","previous_response_id":null}}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"warm answer 1","annotations":[]}]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_warm_1","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"warm answer 1","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":3}}}`),
+			// Turn 2 (reused warm socket under WithOpenAICodexWSSkipColdDial -> mode=delta)
+			[]byte(`{"type":"response.created","response":{"id":"resp_warm_2","status":"in_progress","previous_response_id":"resp_warm_1"}}`),
+			[]byte(`{"type":"response.output_item.done","item":{"id":"msg_2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"warm answer 2","annotations":[]}]}}`),
+			[]byte(`{"type":"response.completed","response":{"id":"resp_warm_2","status":"completed","output":[{"id":"msg_2","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"warm answer 2","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":3}}}`),
+			// Turn 3 (parked socket triggers errCodexWSRetryFresh -> must fall back to HTTP without cold dial)
+			[]byte(`{"type":"error","error":{"code":"previous_response_not_found","message":"expired"}}`),
+		},
+	}
+
+	var dialCount atomic.Int32
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			dialCount.Add(1)
+			return wsConn1
+		},
+	}
+	defer wsTransport.Close()
+
+	var httpCalls atomic.Int32
+	httpUpstream := &customHTTPUpstreamStub{
+		doFunc: func(req *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			sse := strings.Join([]string{
+				"event: response.created",
+				`data: {"type":"response.created","response":{"id":"resp_http_fallback","status":"in_progress"}}`,
+				"",
+				"event: response.output_text.delta",
+				`data: {"type":"response.output_text.delta","delta":"via http fallback"}`,
+				"",
+				"event: response.completed",
+				`data: {"type":"response.completed","response":{"id":"resp_http_fallback","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3}}}`,
+				"",
+				"",
+			}, "\n")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sse)),
+			}, nil
+		},
+	}
+
+	account := &Account{
+		ID:          6210,
+		Name:        "oauth-skip-cold-dial",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-uuid"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		cfg:              cfg,
+		httpUpstream:     httpUpstream,
+		cache:            &stubGatewayCache{},
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+
+	run := func(skipColdDial bool, sessionHeader, body string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.167.0")
+		c.Request.Header.Set("session-id", sessionHeader)
+		ctx := c.Request.Context()
+		if skipColdDial {
+			ctx = WithOpenAICodexWSSkipColdDial(ctx)
+		}
+		res, err := svc.Forward(ctx, c, account, []byte(body))
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return rec.Body.String()
+	}
+
+	// 1. With no kept socket, skipColdDial must bypass WS dial and go straight to HTTP.
+	out0 := run(true, "sess-cold-miss", `{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-warm-1","input":[{"type":"message","role":"user","content":"q0"}]}`)
+	require.Contains(t, out0, "via http fallback")
+	require.Equal(t, int32(0), dialCount.Load(), "no_kept with skipColdDial must not dial WS")
+	require.Equal(t, int32(1), httpCalls.Load())
+
+	// 2. Normal attempt (switchCount==0) dials once and parks the warm WS socket.
+	out1 := run(false, "sess-warm-1", `{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-warm-1","input":[{"type":"message","role":"user","content":"q1"}]}`)
+	require.Contains(t, out1, "warm answer 1")
+	require.Equal(t, int32(1), dialCount.Load())
+	require.Equal(t, int32(1), httpCalls.Load())
+
+	// 3. Failover retry (skipColdDial=true) hitting the same warm (account, session) reuses the kept socket for delta!
+	out2 := run(true, "sess-warm-1", `{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-warm-1","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"warm answer 1"}]},{"type":"message","role":"user","content":"q2"}]}`)
+	require.Contains(t, out2, "warm answer 2")
+	require.Equal(t, int32(1), dialCount.Load(), "warm kept socket must be reused without dialing")
+	require.Equal(t, int32(1), httpCalls.Load(), "warm kept socket reuse must not fall back to HTTP")
+
+	wsConn1.mu.Lock()
+	require.Len(t, wsConn1.writes, 2)
+	turn2Wire := requestToJSONString(wsConn1.writes[1])
+	wsConn1.mu.Unlock()
+	require.Equal(t, "resp_warm_1", gjson.Get(turn2Wire, "previous_response_id").String(), "warm WS reuse on failover must send delta")
+
+	// 4. When the kept socket fails with errCodexWSRetryFresh under skipColdDial, fall back to HTTP without a cold dial.
+	out3 := run(true, "sess-warm-1", `{"model":"gpt-5.4","stream":true,"instructions":"be brief","prompt_cache_key":"pck-warm-1","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"warm answer 1"}]},{"type":"message","role":"user","content":"q2"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"warm answer 2"}]},{"type":"message","role":"user","content":"q3"}]}`)
+	require.Contains(t, out3, "via http fallback")
+	require.Equal(t, int32(1), dialCount.Load(), "retry_fresh under skipColdDial must never dial a fresh WS")
+	require.Equal(t, int32(2), httpCalls.Load())
+}

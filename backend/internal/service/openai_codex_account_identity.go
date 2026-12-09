@@ -266,6 +266,26 @@ func applyCodexAccountIdentityClientMetadataRaw(body []byte, account *Account, a
 	return next, changed, nil
 }
 
+// isolateOpenAICodexHyphenSessionHeaders ensures client-supplied Codex CLI 0.162+
+// hyphenated session-id / thread-id headers never leave the gateway unisolated
+// when an OAuth account lacks a credential namespace for applyCodexAccountIdentityHeaders.
+func isolateOpenAICodexHyphenSessionHeaders(headers http.Header, identitySource *Account, apiKeyID int64) {
+	if headers == nil {
+		return
+	}
+	hasNamespace := codexAccountIdentityNamespace(identitySource) != ""
+	for _, hdr := range [...]string{"session-id", "thread-id"} {
+		raw := strings.TrimSpace(headers.Get(hdr))
+		if raw == "" {
+			headers.Del(hdr)
+			continue
+		}
+		if !hasNamespace {
+			headers.Set(hdr, isolateOpenAIUpstreamSessionID(apiKeyID, identitySource, raw))
+		}
+	}
+}
+
 func applyCodexAccountIdentityHeaders(headers http.Header, account *Account, apiKeyID int64) {
 	if headers == nil || codexAccountIdentityNamespace(account) == "" {
 		return
