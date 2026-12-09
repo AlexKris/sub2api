@@ -1179,9 +1179,9 @@ func TestRetryTransientCapacityPoolPass(t *testing.T) {
 	require.Equal(t, 10, effectiveMaxAccountSwitches(10, hardErr))
 	require.Equal(t, 40, effectiveMaxAccountSwitches(40, transientErr))
 
-	require.Equal(t, 300*time.Millisecond, origDelays[0])
-	require.Equal(t, 600*time.Millisecond, origDelays[1])
-	require.Equal(t, 1000*time.Millisecond, origDelays[2])
+	require.Equal(t, 500*time.Millisecond, origDelays[0])
+	require.Equal(t, 1200*time.Millisecond, origDelays[1])
+	require.Equal(t, 2500*time.Millisecond, origDelays[2])
 	require.Equal(t, time.Millisecond, transientCapacityPoolPassDelayFor(-1))
 	require.Equal(t, time.Millisecond, transientCapacityPoolPassDelayFor(5))
 
@@ -1238,6 +1238,78 @@ func TestRetryTransientCapacityPoolPass(t *testing.T) {
 	require.Empty(t, pass.failedIDs)
 	require.Zero(t, pass.lastFailedID)
 	require.Zero(t, pass.deferredClearID)
+	require.False(t, pass.HasTransientFailure())
+	require.False(t, pass.WallClockExhausted())
+}
+
+func TestTransientCapacityPassState_JitterAndWallClockBudget(t *testing.T) {
+	transientErr := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true}
+
+	// Default jitter stays strictly within ±20% across 200 samples.
+	for _, base := range transientCapacityPoolPassDelays {
+		lo := time.Duration(float64(base) * (1.0 - transientCapacityJitterRatio))
+		hi := time.Duration(float64(base) * (1.0 + transientCapacityJitterRatio))
+		for range 200 {
+			got := applyTransientCapacityJitter(base)
+			require.GreaterOrEqual(t, got, lo)
+			require.LessOrEqual(t, got, hi)
+		}
+	}
+
+	// Controllable clock: verifies 120s wall-clock cap without real sleeps.
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	var slept []time.Duration
+	pass := transientCapacityPassState{
+		nowFunc:    func() time.Time { return now },
+		jitterFunc: func(base time.Duration) time.Duration { return base },
+		sleepFunc: func(_ context.Context, d time.Duration) bool {
+			slept = append(slept, d)
+			now = now.Add(d)
+			return true
+		},
+	}
+
+	failed := map[int64]struct{}{1: {}, 2: {}}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	require.True(t, pass.HasTransientFailure())
+	require.False(t, pass.WallClockExhausted())
+
+	// Pass 0 -> 500ms, Pass 1 -> 1200ms, Pass 2 -> 2500ms
+	retry, canceled := pass.RetryPoolPass(context.Background(), failed, transientErr, 2, 10)
+	require.True(t, retry)
+	require.False(t, canceled)
+
+	failed[1], failed[2] = struct{}{}, struct{}{}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	retry, canceled = pass.RetryPoolPass(context.Background(), failed, transientErr, 4, 10)
+	require.True(t, retry)
+	require.False(t, canceled)
+
+	failed[1], failed[2] = struct{}{}, struct{}{}
+	pass.RecordFailure(1)
+	pass.RecordFailure(2)
+	retry, canceled = pass.RetryPoolPass(context.Background(), failed, transientErr, 6, 10)
+	require.True(t, retry)
+	require.False(t, canceled)
+	require.Equal(t, []time.Duration{500 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond}, slept)
+
+	// Remaining budget < next pass delay (2500ms) must stop without sleeping past 120s.
+	now = pass.startedAt.Add(transientCapacityMaxWallClock - 1500*time.Millisecond)
+	failed[1] = struct{}{}
+	pass.RecordFailure(1)
+	retry, canceled = pass.RetryPoolPass(context.Background(), failed, transientErr, 8, 10)
+	require.False(t, retry)
+	require.False(t, canceled)
+	require.Len(t, slept, 3, "must not sleep when delay exceeds remaining wall-clock budget")
+
+	// At/past 120s, WallClockExhausted reports true and Reset clears it.
+	now = pass.startedAt.Add(transientCapacityMaxWallClock)
+	require.True(t, pass.WallClockExhausted())
+	pass.Reset()
+	require.False(t, pass.WallClockExhausted())
+	require.False(t, pass.HasTransientFailure())
 }
 
 func TestCapacityShedFailoverExhaustedPreservesServerIsOverloaded(t *testing.T) {

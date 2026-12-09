@@ -803,9 +803,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		// Select account supporting the requested model
+		preserveSticky := switchCount > 0 && transientCapacityPass.HasTransientFailure()
+		attemptSelectionCtx := selectionCtx
+		if preserveSticky {
+			attemptSelectionCtx = service.WithOpenAIPreserveStickyBinding(attemptSelectionCtx)
+		}
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			attemptSelectionCtx,
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -1005,7 +1010,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		admissionSessionHash := sessionHash
+		if preserveSticky {
+			admissionSessionHash = ""
+		}
+		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, admissionSessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
@@ -1204,7 +1213,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					}
 					lastFailoverErr = failoverErr
 					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
-					if switchCount >= effectiveMaxSwitches {
+					if switchCount >= effectiveMaxSwitches || (failoverErr.RequestScopedTransient && transientCapacityPass.WallClockExhausted()) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -1262,6 +1271,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), nil)
+		}
+
+		if preserveSticky && sessionHash != "" {
+			if bindErr := h.gatewayService.BindStickySessionAfterProfitAdmission(c.Request.Context(), apiKey.GroupID, sessionHash, account.ID); bindErr != nil {
+				reqLog.Warn("openai.bind_sticky_session_after_failover_success_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
 		}
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
@@ -1591,9 +1606,14 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if effectiveMappedModel != "" {
 			currentRoutingModel = effectiveMappedModel
 		}
+		preserveSticky := switchCount > 0 && transientCapacityPass.HasTransientFailure()
+		attemptSelectionCtx := selectionCtx
+		if preserveSticky {
+			attemptSelectionCtx = service.WithOpenAIPreserveStickyBinding(attemptSelectionCtx)
+		}
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			attemptSelectionCtx,
 			apiKey.GroupID,
 			"", // no previous_response_id
 			sessionHash,
@@ -1699,7 +1719,11 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		admissionSessionHash := sessionHash
+		if preserveSticky {
+			admissionSessionHash = ""
+		}
+		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, admissionSessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
@@ -1869,7 +1893,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					}
 					lastFailoverErr = failoverErr
 					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
-					if switchCount >= effectiveMaxSwitches {
+					if switchCount >= effectiveMaxSwitches || (failoverErr.RequestScopedTransient && transientCapacityPass.WallClockExhausted()) {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -1912,6 +1936,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, result.FirstTokenMs)
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, nil)
+		}
+
+		if preserveSticky && sessionHash != "" {
+			if bindErr := h.gatewayService.BindStickySessionAfterProfitAdmission(c.Request.Context(), apiKey.GroupID, sessionHash, account.ID); bindErr != nil {
+				reqLog.Warn("openai_messages.bind_sticky_session_after_failover_success_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
 		}
 
 		submitMessagesUsage(result)
@@ -3388,7 +3418,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		lastFailoverErr = failoverErr
 		effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
-		if switchCount >= effectiveMaxSwitches {
+		if switchCount >= effectiveMaxSwitches || (failoverErr.RequestScopedTransient && transientCapacityPass.WallClockExhausted()) {
 			closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
 			return false
 		}
@@ -3440,7 +3470,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Derive selection ctx from the live outer ctx on each iteration so
 		// session preemption cancellation and profit-gate admission updates
 		// propagate into subsequent selections while preserving denied platforms.
+		preserveStickyWS := switchCount > 0 && transientCapacityPass.HasTransientFailure()
 		wsSelectionCtx, _ := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
+		if preserveStickyWS {
+			wsSelectionCtx = service.WithOpenAIPreserveStickyBinding(wsSelectionCtx)
+		}
 		// Re-evaluated on every selection: a current-turn failover replay clears
 		// previousResponseID because the retry payload already carries the full
 		// input, so it must not be held to the original continuation chain.
@@ -3665,8 +3699,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// captured by the previous failover account before credential lookup.
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
-			reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		if !preserveStickyWS {
+			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); err != nil {
+				reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			}
 		}
 
 		token, _, err := h.gatewayService.GetRequestCredential(ctx, c, account)
@@ -3916,6 +3952,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					turnErr,
 				)
 				if turnErr == nil {
+					if switchCount > 0 && transientCapacityPass.HasTransientFailure() && sessionHash != "" {
+						if bindErr := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, apiKey.GroupID, sessionHash, account.ID); bindErr != nil {
+							reqLog.Warn("openai.websocket_bind_sticky_session_after_failover_success_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+						}
+					}
 					// Reset per-turn failover state once a turn completes cleanly so long-lived
 					// WS sessions retain a full failover budget and re-admit accounts that only
 					// suffered transient failures on earlier turns.

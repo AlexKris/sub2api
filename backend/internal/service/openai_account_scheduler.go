@@ -515,6 +515,26 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	return selection, decision, nil
 }
 
+type openAIPreserveStickyBindingContextKey struct{}
+
+// WithOpenAIPreserveStickyBinding marks ctx so fallback account selections
+// during transient failover retries keep the original sticky binding intact
+// until an alternate account actually succeeds.
+func WithOpenAIPreserveStickyBinding(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAIPreserveStickyBindingContextKey{}, true)
+}
+
+func openAIPreserveStickyBindingFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(openAIPreserveStickyBindingContextKey{}).(bool)
+	return v
+}
+
 func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	ctx context.Context,
 	req OpenAIAccountScheduleRequest,
@@ -542,7 +562,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	if req.ExcludedIDs != nil {
 		if _, excluded := req.ExcludedIDs[accountID]; excluded {
-			return nil, false, nil
+			return nil, true, nil
 		}
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
@@ -2408,7 +2428,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	decision := OpenAIAccountScheduleDecision{}
-	preserveStickyBinding := preserveOpenAIGuardianParentBinding(ctx, sessionHash) || openAIImageSizeSpilloverPass(ctx)
+	preserveStickyBinding := preserveOpenAIGuardianParentBinding(ctx, sessionHash) ||
+		openAIImageSizeSpilloverPass(ctx) ||
+		openAIPreserveStickyBindingFromContext(ctx)
 	guardianParentAccountID := int64(0)
 	if strings.TrimSpace(previousResponseID) == "" {
 		guardianParentAccountID = s.resolveOpenAIGuardianParentAccountID(ctx, groupID)

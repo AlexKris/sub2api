@@ -191,9 +191,14 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
+		preserveSticky := switchCount > 0 && transientCapacityPass.HasTransientFailure()
+		attemptSelectionCtx := selectionCtx
+		if preserveSticky {
+			attemptSelectionCtx = service.WithOpenAIPreserveStickyBinding(attemptSelectionCtx)
+		}
 		reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			selectionCtx,
+			attemptSelectionCtx,
 			apiKey.GroupID,
 			"",
 			sessionHash,
@@ -315,7 +320,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 		}
 
-		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		admissionSessionHash := sessionHash
+		if preserveSticky {
+			admissionSessionHash = ""
+		}
+		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, admissionSessionHash, selection, reqStream, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
@@ -482,7 +491,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					}
 					lastFailoverErr = failoverErr
 					effectiveMaxSwitches := effectiveMaxAccountSwitches(maxAccountSwitches, failoverErr)
-					if switchCount >= effectiveMaxSwitches {
+					if switchCount >= effectiveMaxSwitches || (failoverErr.RequestScopedTransient && transientCapacityPass.WallClockExhausted()) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -523,6 +532,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), true, result.FirstTokenMs)
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), true, nil)
+		}
+
+		if preserveSticky && sessionHash != "" {
+			if bindErr := h.gatewayService.BindStickySessionAfterProfitAdmission(c.Request.Context(), apiKey.GroupID, sessionHash, account.ID); bindErr != nil {
+				reqLog.Warn("openai_chat_completions.bind_sticky_session_after_failover_success_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
 		}
 
 		submitChatUsage(result)
