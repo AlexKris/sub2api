@@ -3426,12 +3426,21 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
 	wsPoolDenials := newCompositePoolPlatformDenials()
-	wsSelectionCtx := ctx
+	var cleanupPreemptOnce func()
+	defer func() {
+		if cleanupPreemptOnce != nil {
+			cleanupPreemptOnce()
+		}
+	}()
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		// Derive selection ctx from the live outer ctx on each iteration so
+		// session preemption cancellation and profit-gate admission updates
+		// propagate into subsequent selections while preserving denied platforms.
+		wsSelectionCtx, _ := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
 		// Re-evaluated on every selection: a current-turn failover replay clears
 		// previousResponseID because the retry payload already carries the full
 		// input, so it must not be held to the original continuation chain.
@@ -3494,19 +3503,17 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		transientCapacityPass.ReleaseDeferred(failedAccountIDs)
 
 		account := selection.Account
-		wsAttemptCtx := ctx
-		if compositePoolAttemptPolicyApplies(c, apiKey) {
+		isCompositePoolWS := compositePoolAttemptPolicyApplies(c, apiKey)
+		if isCompositePoolWS {
 			attemptPolicyWS := evaluateCompositePoolAttemptPolicy(
 				ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, wsRouteModel, false)
-			wsAttemptCtx = attemptPolicyWS.AttemptCtx
 			if attemptPolicyWS.Failure.denied() {
 				releaseCompositePoolSelection(selection)
 				if attemptPolicyWS.Failure.deniesPlatform() {
 					wsPoolDenials.deny(account.Platform)
 				}
 				failedAccountIDs[account.ID] = struct{}{}
-				retryCtx, ok := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
-				if !ok {
+				if _, ok := compositePoolSelectionRetryContext(ctx, wsPoolDenials); !ok {
 					if attemptPolicyWS.Failure.QuotaErr != nil {
 						closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 					} else {
@@ -3514,7 +3521,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					}
 					return
 				}
-				wsSelectionCtx = retryCtx
 				continue
 			}
 		}
@@ -3643,6 +3649,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		// 准入完成：门并入连接 ctx，turn 级复核与 failover 重选共用。
 		ctx = admissionCtx
+		wsAttemptCtx := ctx
+		if isCompositePoolWS {
+			wsAttemptCtx = compositePoolAttemptContext(ctx, account)
+		}
 		if wsDecision := checkSelectedAccountModeration(c, account.ID); wsDecision != nil && !wsDecision.AllowNextStage {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
@@ -3990,9 +4000,20 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 		// WebSocket 首包可能很大，hash 必须在 hooks 外算成字符串，避免 AfterTurn 闭包保活请求体。
 		requestPayloadHash = service.HashUsageRequestPayload(wsFirstMessage)
-		if preemptCtx, cleanupPreempt, armed := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(wsAttemptCtx, c, account, wsFirstMessage, wsConn); armed {
-			wsAttemptCtx = preemptCtx
-			defer cleanupPreempt()
+		// Arm session preemption on the outer connection ctx (not wsAttemptCtx) so
+		// failover retries inherit the preemption key and never self-preempt the
+		// same client wsConn, while keeping ResolvedTargetPlatform scoped strictly
+		// to wsAttemptCtx for Composite Pool requests.
+		if preemptCtx, cleanupPreempt, armed := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, account, wsFirstMessage, wsConn); armed && preemptCtx != ctx {
+			ctx = preemptCtx
+			if cleanupPreemptOnce == nil {
+				cleanupPreemptOnce = cleanupPreempt
+			}
+			if isCompositePoolWS {
+				wsAttemptCtx = compositePoolAttemptContext(ctx, account)
+			} else {
+				wsAttemptCtx = ctx
+			}
 		}
 
 		for {
