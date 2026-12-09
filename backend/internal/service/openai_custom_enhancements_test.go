@@ -1376,7 +1376,7 @@ func TestCodexWSTransport_PrefixMismatchStructuralDetail(t *testing.T) {
 	require.Equal(t, "out:1/2:message[content,phase,role]->message[content,role]", detail)
 	require.NotContains(t, detail, "SECRET")
 
-	// Case 2: reasoning echoed with empty summary (stripped) -> reports expected message vs mismatched reasoning sig.
+	// Case 2: reasoning echoed with empty summary (stripped) -> advances past sealed reasoning and hits delta.
 	turn2ChangedReasoning := []byte(`{"model":"gpt-6.1-sol","stream":true,"store":false,"input":[
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"SUPER_SECRET_USER_PROMPT"}]},
 		{"type":"reasoning","summary":[],"encrypted_content":"enc_secret_blob"},
@@ -1385,9 +1385,22 @@ func TestCodexWSTransport_PrefixMismatchStructuralDetail(t *testing.T) {
 	]}`)
 	shape3, ok := computeCodexWSTurnShape(turn2ChangedReasoning)
 	require.True(t, ok)
-	_, miss, detail = buildCodexWSDeltaMessage(kept, shape3)
+	delta3, miss, detail := buildCodexWSDeltaMessage(kept, shape3)
+	require.Empty(t, miss, "stripped reasoning summary must still hit delta (detail=%s)", detail)
+	require.Equal(t, "resp_1", gjson.GetBytes(delta3, "previous_response_id").String())
+	require.Equal(t, int64(1), gjson.GetBytes(delta3, "input.#").Int())
+
+	// Case 2b: non-reasoning output item replaced by wrong item type -> reports structural diff with zero plaintext.
+	turn2WrongType := []byte(`{"model":"gpt-6.1-sol","stream":true,"store":false,"input":[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"SUPER_SECRET_USER_PROMPT"}]},
+		{"type":"function_call","call_id":"call_secret","name":"shell","arguments":"SECRET"},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"FOLLOWUP_SECRET"}]}
+	]}`)
+	shape3b, ok := computeCodexWSTurnShape(turn2WrongType)
+	require.True(t, ok)
+	_, miss, detail = buildCodexWSDeltaMessage(kept, shape3b)
 	require.Equal(t, "prefix", miss)
-	require.Equal(t, "out:1/2:message[content,phase,role]->reasoning[encrypted_content]", detail)
+	require.Equal(t, "out:1/2:message[content,phase,role]->function_call[arguments,call_id,name]", detail)
 	require.NotContains(t, detail, "SECRET")
 
 	// Case 3: earlier input item modified -> reports in:0/1 signature with zero plaintext.
@@ -1681,4 +1694,283 @@ func TestCodexWSTransport_SkipColdDialReusesWarmSocketAndSkipsNoKept(t *testing.
 	require.Contains(t, out3, "via http fallback")
 	require.Equal(t, int32(1), dialCount.Load(), "retry_fresh under skipColdDial must never dial a fresh WS")
 	require.Equal(t, int32(2), httpCalls.Load())
+}
+
+func TestCodexWSTransport_SessionKeyIsolatesSubagentsAndThreads(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+	var (
+		mu    sync.Mutex
+		conns []*openAIWSReaderLoopCaptureConn
+	)
+	wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+	wsTransport.dialer = &openAIWSTooBigDialer{
+		dialFunc: func() openAIWSClientConn {
+			conn := newOpenAIWSReaderLoopCaptureConn()
+			mu.Lock()
+			connIdx := len(conns) + 1
+			conns = append(conns, conn)
+			mu.Unlock()
+			conn.onWrite = func(turnIdx int) {
+				respID := fmt.Sprintf("resp_c%d_t%d", connIdx, turnIdx)
+				text := fmt.Sprintf("c%d-t%d", connIdx, turnIdx)
+				conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress"}}`, respID))
+				conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.output_item.done","item":{"id":"msg_%d_%d","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q,"annotations":[]}]}}`, connIdx, turnIdx, text))
+				conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","output":[{"id":"msg_%d_%d","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q,"annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":3}}}`, respID, connIdx, turnIdx, text))
+			}
+			return conn
+		},
+	}
+	defer wsTransport.Close()
+
+	account := &Account{
+		ID:          6211,
+		Name:        "oauth-thread-isolation",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 4,
+		Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-iso"},
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+	}
+	repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+	svc := &OpenAIGatewayService{
+		accountRepo:      repo,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		cfg:              cfg,
+		httpUpstream:     &customHTTPUpstreamStub{},
+		cache:            &stubGatewayCache{},
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		codexWSTransport: wsTransport,
+	}
+
+	send := func(headers map[string]string, body string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.Header.Set("User-Agent", "codex_cli_rs/0.167.0")
+		c.Request.Header.Set("session-id", "shared-sess-1")
+		for k, v := range headers {
+			c.Request.Header.Set(k, v)
+		}
+		res, err := svc.Forward(c.Request.Context(), c, account, []byte(body))
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		return rec.Body.String()
+	}
+
+	// 1. Main thread Turn 1 opens conn #1 and parks it under thread-main.
+	send(map[string]string{"thread-id": "thread-main"},
+		`{"model":"gpt-5.4","stream":true,"instructions":"main sys","prompt_cache_key":"shared-pck","input":[{"type":"message","role":"user","content":"main q1"}]}`)
+
+	// 2. Interleaved guardian subagent with the SAME session-id & prompt_cache_key must NOT evict main's kept socket.
+	send(map[string]string{"x-openai-subagent": "guardian"},
+		`{"model":"gpt-5.4","stream":true,"instructions":"guardian sys","prompt_cache_key":"shared-pck","input":[{"type":"message","role":"user","content":"review tool call"}]}`)
+
+	// 3. Interleaved child thread with different thread-id and memory request_kind must NOT evict main's kept socket.
+	send(map[string]string{"thread-id": "thread-sub-2", "x-codex-turn-metadata": `{"thread_id":"thread-sub-2","request_kind":"memory"}`},
+		`{"model":"gpt-5.4","stream":true,"instructions":"memory sys","prompt_cache_key":"shared-pck","input":[{"type":"message","role":"user","content":"summarize memory"}]}`)
+
+	// 4. Main thread Turn 2 must still reuse conn #1 and send mode=delta (previous_response_id=resp_c1_t1).
+	send(map[string]string{"thread-id": "thread-main"},
+		`{"model":"gpt-5.4","stream":true,"instructions":"main sys","prompt_cache_key":"shared-pck","input":[{"type":"message","role":"user","content":"main q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"c1-t1"}]},{"type":"message","role":"user","content":"main q2"}]}`)
+
+	mu.Lock()
+	require.Len(t, conns, 3, "main, guardian, and memory sub-thread must each own separate sockets")
+	mainConn := conns[0]
+	mu.Unlock()
+
+	mainConn.mu.Lock()
+	require.Len(t, mainConn.writes, 2, "main thread Turn 2 must reuse conn #1")
+	turn2Wire := string(mainConn.writes[1])
+	mainConn.mu.Unlock()
+	require.Equal(t, "resp_c1_t1", gjson.Get(turn2Wire, "previous_response_id").String(), "interleaved guardian/sub-thread must not break main thread mode=delta")
+	require.Equal(t, int64(1), gjson.Get(turn2Wire, "input.#").Int())
+}
+
+func TestCodexWSTransport_TransientOverloadPreservesWarmSocket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	runScenario := func(t *testing.T, name string, turn2Events [][]byte, expectReusedOnTurn3 bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+
+			var (
+				mu    sync.Mutex
+				conns []*openAIWSReaderLoopCaptureConn
+			)
+			wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+			wsTransport.bareErrorDrainTimeout = 10 * time.Millisecond
+			wsTransport.dialer = &openAIWSTooBigDialer{
+				dialFunc: func() openAIWSClientConn {
+					conn := newOpenAIWSReaderLoopCaptureConn()
+					mu.Lock()
+					connIdx := len(conns) + 1
+					conns = append(conns, conn)
+					mu.Unlock()
+					conn.onWrite = func(turnIdx int) {
+						if connIdx == 1 && turnIdx == 1 {
+							conn.readCh <- []byte(`{"type":"response.created","response":{"id":"resp_anchor_1","status":"in_progress"}}`)
+							conn.readCh <- []byte(`{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"anchor answer","annotations":[]}]}}`)
+							conn.readCh <- []byte(`{"type":"response.completed","response":{"id":"resp_anchor_1","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"anchor answer","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":3}}}`)
+							return
+						}
+						if connIdx == 1 && turnIdx == 2 {
+							for _, ev := range turn2Events {
+								conn.readCh <- ev
+							}
+							return
+						}
+						respID := fmt.Sprintf("resp_ok_c%d_t%d", connIdx, turnIdx)
+						conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress"}}`, respID))
+						conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.output_item.done","item":{"id":"msg_ok","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered answer","annotations":[]}]}}`))
+						conn.readCh <- []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","output":[{"id":"msg_ok","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"recovered answer","annotations":[]}]}],"usage":{"input_tokens":2,"output_tokens":3}}}`, respID))
+					}
+					return conn
+				},
+			}
+			defer wsTransport.Close()
+
+			account := &Account{
+				ID:          6212,
+				Name:        "oauth-overload-keepalive",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Concurrency: 4,
+				Credentials: map[string]any{"access_token": "tok-oauth", "chatgpt_account_id": "acct-keep"},
+				Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+			}
+			repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+			svc := &OpenAIGatewayService{
+				accountRepo:      repo,
+				rateLimitService: &RateLimitService{accountRepo: repo},
+				cfg:              cfg,
+				httpUpstream:     &customHTTPUpstreamStub{},
+				cache:            &stubGatewayCache{},
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector:    NewCodexToolCorrector(),
+				codexWSTransport: wsTransport,
+			}
+
+			doReq := func(body string) (*OpenAIForwardResult, error) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(body)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Request.Header.Set("User-Agent", "codex_cli_rs/0.167.0")
+				c.Request.Header.Set("thread-id", "thread-keep-1")
+				return svc.Forward(c.Request.Context(), c, account, []byte(body))
+			}
+
+			turn1Body := `{"model":"gpt-5.4","stream":true,"instructions":"sys","prompt_cache_key":"pck-keep","input":[{"type":"message","role":"user","content":"q1"}]}`
+			turn2Body := `{"model":"gpt-5.4","stream":true,"instructions":"sys","prompt_cache_key":"pck-keep","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"anchor answer"}]},{"type":"message","role":"user","content":"q2"}]}`
+
+			// Turn 1 establishes lastResponseID = resp_anchor_1.
+			res1, err1 := doReq(turn1Body)
+			require.NoError(t, err1)
+			require.NotNil(t, res1)
+
+			// Turn 2 hits transient overload (503).
+			_, err2 := doReq(turn2Body)
+			require.Error(t, err2)
+
+			// Turn 3 retries Turn 2 on the same account.
+			res3, err3 := doReq(turn2Body)
+			require.NoError(t, err3)
+			require.NotNil(t, res3)
+
+			mu.Lock()
+			dialed := len(conns)
+			conn1 := conns[0]
+			mu.Unlock()
+
+			if expectReusedOnTurn3 {
+				require.Equal(t, 1, dialed, "warm socket must stay parked across transient overload")
+				conn1.mu.Lock()
+				require.Len(t, conn1.writes, 3)
+				turn3Wire := string(conn1.writes[2])
+				conn1.mu.Unlock()
+				require.Equal(t, "resp_anchor_1", gjson.Get(turn3Wire, "previous_response_id").String(), "retry after transient overload must still send mode=delta")
+				require.Equal(t, int64(1), gjson.Get(turn3Wire, "input.#").Int())
+			} else {
+				require.Equal(t, 2, dialed, "dirty/untrusted trailing frame must close socket and dial fresh")
+			}
+		})
+	}
+
+	// Case 1: response.failed(server_is_overloaded) preserves anchor & parks socket.
+	runScenario(t, "response_failed_overloaded_parks_socket", [][]byte{
+		[]byte(`{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}}`),
+	}, true)
+
+	// Case 2: bare error(server_is_overloaded) + trailing response.failed drains cleanly & parks socket.
+	runScenario(t, "bare_error_with_trailing_response_failed_drains_and_parks", [][]byte{
+		[]byte(`{"type":"error","status":503,"error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+		[]byte(`{"type":"response.failed","response":{"id":"resp_fail","status":"failed","error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}}`),
+	}, true)
+
+	// Case 3: bare error(server_is_overloaded) followed by unexpected dirty frame closes socket safely.
+	runScenario(t, "bare_error_with_dirty_trailing_frame_closes_socket", [][]byte{
+		[]byte(`{"type":"error","status":503,"error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+		[]byte(`{"type":"response.output_text.delta","delta":"unexpected stray frame"}`),
+	}, false)
+}
+
+func TestCodexWSTransport_DeltaPrefixMatchesReplayedReasoningWithAlteredSummary(t *testing.T) {
+	turn1Body := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"sys","input":[{"type":"message","role":"user","content":"run tool"}]}`)
+	shape1, ok := computeCodexWSTurnShape(turn1Body)
+	require.True(t, ok)
+
+	reasoningOut := []byte(`{"id":"rs_1","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"initial summary"}],"encrypted_content":"enc_abc"}`)
+	funcCallOut := []byte(`{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"shell","arguments":"{\"cmd\":\"ls\"}"}`)
+	rsDigest, rsSig, okRS := canonicalCodexWSItemHashFromRaw(reasoningOut)
+	require.True(t, okRS)
+	fcDigest, fcSig, okFC := canonicalCodexWSItemHashFromRaw(funcCallOut)
+	require.True(t, okFC)
+
+	kept := &keptCodexWSSocket{
+		lastResponseID: "resp_reason_1",
+		fieldsHash:     shape1.fieldsHash,
+		inputHashes:    shape1.itemHashes,
+		inputSigs:      shape1.itemSigs,
+		outputHashes:   []codexWSItemDigest{rsDigest, fcDigest},
+		outputSigs:     []string{rsSig, fcSig},
+		outputSealed:   []bool{true, false},
+	}
+
+	// Subcase A: Client replays reasoning with altered summary text before function_call + function_call_output.
+	turn2Altered := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"sys","input":[{"type":"message","role":"user","content":"run tool"},{"type":"reasoning","summary":[{"type":"summary_text","text":"mutated summary"}],"encrypted_content":"enc_abc"},{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{\"cmd\":\"ls\"}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	shape2Altered, ok := computeCodexWSTurnShape(turn2Altered)
+	require.True(t, ok)
+	deltaMsg, miss, detail := buildCodexWSDeltaMessage(kept, shape2Altered)
+	require.Empty(t, miss, "replayed reasoning with altered summary must advance pos and hit delta (detail=%s)", detail)
+	require.Equal(t, "resp_reason_1", gjson.GetBytes(deltaMsg, "previous_response_id").String())
+	require.Equal(t, int64(1), gjson.GetBytes(deltaMsg, "input.#").Int())
+	require.Equal(t, "function_call_output", gjson.GetBytes(deltaMsg, "input.0.type").String())
+
+	// Subcase B: Client omits reasoning item entirely -> must still match function_call and send only function_call_output.
+	turn2Omitted := []byte(`{"model":"gpt-5.4","stream":true,"instructions":"sys","input":[{"type":"message","role":"user","content":"run tool"},{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{\"cmd\":\"ls\"}"},{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+	shape2Omitted, ok := computeCodexWSTurnShape(turn2Omitted)
+	require.True(t, ok)
+	deltaMsg2, miss2, detail2 := buildCodexWSDeltaMessage(kept, shape2Omitted)
+	require.Empty(t, miss2, "omitted reasoning must still hit delta (detail=%s)", detail2)
+	require.Equal(t, "resp_reason_1", gjson.GetBytes(deltaMsg2, "previous_response_id").String())
+	require.Equal(t, int64(1), gjson.GetBytes(deltaMsg2, "input.#").Int())
 }

@@ -23,18 +23,39 @@ import (
 )
 
 const (
-	openAICodexWSBetaHeader        = "responses_websockets=2026-02-06"
-	openAICodexWSMaxBodyBytes      = 16 << 20 // 16 MiB safety cap; larger bodies go straight to HTTP
-	openAICodexWSPreludeLimit      = 8
-	openAICodexWSIdleTTL           = 10 * time.Minute
-	openAICodexWSMaxKeptSockets    = 64
-	openAICodexWSMaxKeptPerAccount = 16
-	openAICodexWSTooBigShunTTL     = 10 * time.Minute
-	openAICodexWSDialShunTTL       = 30 * time.Second
+	openAICodexWSBetaHeader            = "responses_websockets=2026-02-06"
+	openAICodexWSMaxBodyBytes          = 16 << 20 // 16 MiB safety cap; larger bodies go straight to HTTP
+	openAICodexWSPreludeLimit          = 8
+	openAICodexWSIdleTTL               = 10 * time.Minute
+	openAICodexWSMaxKeptSockets        = 256
+	openAICodexWSMaxKeptPerAccount     = 16
+	openAICodexWSTooBigShunTTL         = 10 * time.Minute
+	openAICodexWSDialShunTTL           = 30 * time.Second
+	openAICodexWSBareErrorDrainTimeout = 50 * time.Millisecond
 )
 
 type openAISkipCodexWSTransportCtxKey struct{}
 type openAICodexWSSkipColdDialCtxKey struct{}
+type openAICodexWSSubagentCtxKey struct{}
+
+func withOpenAICodexWSSubagent(ctx context.Context, subagent string) context.Context {
+	subagent = strings.ToLower(strings.TrimSpace(subagent))
+	if subagent == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAICodexWSSubagentCtxKey{}, subagent)
+}
+
+func openAICodexWSSubagentFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(openAICodexWSSubagentCtxKey{}).(string)
+	return v
+}
 
 // WithOpenAISkipCodexWSTransport bypasses transparent HTTP->WS auto-upgrade
 // completely (used by HTTP-bridge paths that must stay on HTTP).
@@ -134,11 +155,12 @@ type codexWSShunEntry struct {
 // handshake refusal, connection limit, disconnect) falls back to HTTP with zero
 // extra retries and zero coupling to upper gateway logic.
 type openAICodexWSTransport struct {
-	dialer       openAIWSClientDialer
-	dialTimeout  time.Duration
-	writeTimeout time.Duration
-	readTimeout  time.Duration
-	nowFunc      func() time.Time
+	dialer                openAIWSClientDialer
+	dialTimeout           time.Duration
+	writeTimeout          time.Duration
+	readTimeout           time.Duration
+	bareErrorDrainTimeout time.Duration
+	nowFunc               func() time.Time
 
 	mu     sync.Mutex
 	kept   map[string]*keptCodexWSSocket
@@ -566,7 +588,7 @@ func (t *openAICodexWSTransport) roundTrip(
 		return nil, false, nil
 	}
 
-	sessionKey := resolveCodexWSTransportSessionKey(account.ID, req.Header, rawBody)
+	sessionKey := resolveCodexWSTransportSessionKey(account.ID, req.Header, rawBody, openAICodexWSSubagentFromContext(req.Context()))
 	if skipColdDial && (sessionKey == "" || !t.hasKept(sessionKey)) {
 		return nil, false, nil
 	}
@@ -612,7 +634,7 @@ func (t *openAICodexWSTransport) roundTrip(
 					return nil, false, nil
 				}
 			} else {
-				resp, err := t.runTurn(req, account, kept, sendMsg, shape, true, isDelta, missReason, missDetail)
+				resp, err := t.runTurn(req, account, kept, len(rawBody), sendMsg, shape, true, isDelta, missReason, missDetail)
 				if err == nil {
 					return resp, true, nil
 				}
@@ -640,7 +662,7 @@ func (t *openAICodexWSTransport) roundTrip(
 		return nil, true, dialErr
 	}
 
-	resp, err := t.runTurn(req, account, kept, fullMsg, shape, false, false, missReason, missDetail)
+	resp, err := t.runTurn(req, account, kept, len(rawBody), fullMsg, shape, false, false, missReason, missDetail)
 	if err != nil {
 		if errors.Is(err, errCodexWSFallBackHTTP) || errors.Is(err, errCodexWSRetryFresh) {
 			return nil, false, nil
@@ -694,6 +716,7 @@ func (t *openAICodexWSTransport) runTurn(
 	req *http.Request,
 	account *Account,
 	kept *keptCodexWSSocket,
+	reqBytes int,
 	msg []byte,
 	shape *codexWSTurnShape,
 	reused bool,
@@ -768,7 +791,13 @@ func (t *openAICodexWSTransport) runTurn(
 				return true
 			})
 		case "error":
-			kept.closeNormally()
+			if kept != nil && kept.key != "" && kept.lastResponseID != "" &&
+				req.Context().Err() == nil && isOpenAIUpstreamCapacityShedEvent(frame) &&
+				tryDrainAfterBareOverloadError(req.Context(), kept.conn, t.bareErrorDrainTimeout) {
+				t.putKept(kept)
+			} else {
+				kept.closeNormally()
+			}
 			if synthResp, fallback := synthesizeCodexWSErrorHTTPResponse(req, respHeader, frame); !fallback && synthResp != nil {
 				if !reused || isCodexWSAccountFailoverError(frame) {
 					logOpenAIWSModeInfo(
@@ -802,9 +831,9 @@ func (t *openAICodexWSTransport) runTurn(
 		missReason = "none"
 	}
 	if missDetail != "" {
-		logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s detail=%s bytes=%d", account.ID, mode, reused, missReason, missDetail, len(msg))
+		logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s detail=%s req_bytes=%d ws_bytes=%d", account.ID, mode, reused, missReason, missDetail, reqBytes, len(msg))
 	} else {
-		logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s bytes=%d", account.ID, mode, reused, missReason, len(msg))
+		logOpenAIWSModeInfo("codex_ws_transport_turn account_id=%d mode=%s reused_conn=%v miss=%s req_bytes=%d ws_bytes=%d", account.ID, mode, reused, missReason, reqBytes, len(msg))
 	}
 
 	return &http.Response{
@@ -923,7 +952,19 @@ func (b *codexWSSSEBody) observeFrame(kind string, frame []byte) {
 		} else if b.kept != nil {
 			b.kept.closeNormally()
 		}
-	case "response.failed", "response.incomplete", "response.done", "error":
+	case "response.failed":
+		b.done = true
+		if b.kept != nil {
+			if b.kept.key != "" && b.kept.lastResponseID != "" && b.ctx.Err() == nil &&
+				isOpenAIUpstreamCapacityShedEvent(frame) &&
+				b.kept.conn != nil && !b.kept.conn.isClosed() && !b.kept.conn.isUnusable() {
+				b.parked = true
+				b.transport.putKept(b.kept)
+			} else {
+				b.kept.closeNormally()
+			}
+		}
+	case "response.incomplete", "response.done", "error":
 		b.done = true
 		if b.kept != nil {
 			b.kept.closeNormally()
@@ -1065,27 +1106,126 @@ func wrapCodexWSCreateMessage(body []byte) []byte {
 	return append(out, rest...)
 }
 
-func resolveCodexWSTransportSessionKey(accountID int64, headers http.Header, body []byte) string {
+func resolveCodexWSTransportSessionKey(accountID int64, headers http.Header, body []byte, subagentHint string) string {
 	if accountID <= 0 {
 		return ""
 	}
-	id := strings.TrimSpace(headers.Get("session_id"))
-	if id == "" {
-		id = strings.TrimSpace(headers.Get("session-id"))
+	turnMetaRaw := strings.TrimSpace(headers.Get(openAIWSTurnMetadataHeader))
+	if turnMetaRaw == "" && len(body) > 0 {
+		turnMetaRaw = strings.TrimSpace(gjson.GetBytes(body, "client_metadata."+openAIWSTurnMetadataHeader).String())
 	}
-	if id == "" {
-		id = strings.TrimSpace(headers.Get("conversation_id"))
+	meta, _ := parseCodexTurnMetadata(turnMetaRaw)
+
+	// Align with openai_ws_execution_scope.go: prefer per-thread identity so
+	// parent turns, subagents, and memory/guardian requests sharing session_id
+	// never evict each other's kept WebSocket socket.
+	threadID := strings.TrimSpace(headers.Get(openAIWSThreadIDHeader))
+	if threadID == "" {
+		threadID = meta.ThreadID
 	}
-	if id == "" {
-		id = strings.TrimSpace(headers.Get("thread-id"))
+	if threadID == "" {
+		if window := strings.TrimSpace(headers.Get(openAIWSWindowIDHeader)); window != "" {
+			if id, _, _ := strings.Cut(window, ":"); strings.TrimSpace(id) != "" {
+				threadID = strings.TrimSpace(id)
+			}
+		}
 	}
-	if id == "" {
-		id = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+	if threadID == "" && len(body) > 0 {
+		threadID = strings.TrimSpace(gjson.GetBytes(body, "client_metadata.thread_id").String())
 	}
-	if id == "" {
-		return ""
+
+	lane := ""
+	switch meta.RequestKind {
+	case "", openAIWSRequestKindTurn, openAIWSRequestKindPrewarm, openAIWSRequestKindCompaction:
+		subagent := strings.ToLower(strings.TrimSpace(subagentHint))
+		if subagent == "" {
+			subagent = strings.ToLower(strings.TrimSpace(headers.Get(openAISubagentHeader)))
+		}
+		if subagent == "" && turnMetaRaw != "" {
+			subagent = strings.ToLower(strings.TrimSpace(codexSubagentKindFromMetadata(turnMetaRaw)))
+		}
+		if subagent == "" && len(body) > 0 {
+			subagent = strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "client_metadata."+openAISubagentHeader).String()))
+		}
+		if subagent != "" {
+			lane = "subagent=" + subagent
+		}
+	default:
+		lane = "kind=" + meta.RequestKind
 	}
-	return strconv.FormatInt(accountID, 10) + "\x00" + id
+
+	identity := ""
+	if threadID != "" {
+		identity = "t:" + threadID
+	} else {
+		id := strings.TrimSpace(headers.Get("session-id"))
+		if id == "" {
+			id = strings.TrimSpace(headers.Get("session_id"))
+		}
+		if id == "" {
+			id = strings.TrimSpace(headers.Get("conversation_id"))
+		}
+		if id == "" && len(body) > 0 {
+			id = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+		}
+		if id == "" {
+			return ""
+		}
+		identity = "s:" + id
+	}
+	if lane != "" {
+		identity += "|" + lane
+	}
+	return strconv.FormatInt(accountID, 10) + "\x00" + identity
+}
+
+// tryDrainAfterBareOverloadError drains an optional trailing response.failed
+// frame after a bare overload error frame before parking the socket for reuse.
+// It uses the background readerLoop channel so timing out never aborts the
+// underlying WebSocket connection.
+func tryDrainAfterBareOverloadError(ctx context.Context, conn *openAIWSConn, timeout time.Duration) bool {
+	if conn == nil || conn.isClosed() || conn.isUnusable() || !conn.hasReaderLoop() {
+		return false
+	}
+	if timeout <= 0 {
+		timeout = openAICodexWSBareErrorDrainTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	for range 8 {
+		select {
+		case payload, ok := <-conn.readerLoopResults:
+			if !ok {
+				return false
+			}
+			trimmed := bytes.TrimSpace(payload)
+			if len(trimmed) == 0 {
+				continue
+			}
+			switch strings.TrimSpace(gjson.GetBytes(trimmed, "type").String()) {
+			case "responsesapi.websocket_timing", "codex.rate_limits", "codex.response.metadata":
+				continue
+			case "response.failed":
+				clean, _ := drainIdleCodexWSTelemetry(conn)
+				return clean
+			default:
+				return false
+			}
+		case <-timer.C:
+			clean, _ := drainIdleCodexWSTelemetry(conn)
+			return clean
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return false
 }
 
 func computeCodexWSTurnShape(body []byte) (*codexWSTurnShape, bool) {
@@ -1214,6 +1354,9 @@ func matchCodexWSDeltaPrefix(
 			continue
 		}
 		if i < len(prevOutputSealed) && prevOutputSealed[i] {
+			if pos < len(curr) && strings.HasPrefix(codexWSSigAt(currSigs, pos), "reasoning[") {
+				pos++
+			}
 			continue
 		}
 		currSig := "eof"
