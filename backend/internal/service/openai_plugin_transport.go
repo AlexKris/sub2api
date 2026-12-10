@@ -18,7 +18,6 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 		}
 	}
 	if response, handled, err := s.tryOpenAICodexWSTransport(request, proxyURL, account); handled {
-		recordCodexCookiesFromResponse(account, request, response)
 		return response, err
 	}
 	// Compress only what goes over the wire, after every step that reads or

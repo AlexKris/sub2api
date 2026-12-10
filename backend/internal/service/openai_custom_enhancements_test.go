@@ -1974,3 +1974,271 @@ func TestCodexWSTransport_DeltaPrefixMatchesReplayedReasoningWithAlteredSummary(
 	require.Equal(t, "resp_reason_1", gjson.GetBytes(deltaMsg2, "previous_response_id").String())
 	require.Equal(t, int64(1), gjson.GetBytes(deltaMsg2, "input.#").Int())
 }
+
+type custom7HeaderCapturingWSDialer struct {
+	mu          sync.Mutex
+	dialHeaders []http.Header
+	nextHeaders func(call int) http.Header
+	nextConn    func(call int) openAIWSClientConn
+	callCount   int
+}
+
+func (d *custom7HeaderCapturingWSDialer) Dial(_ context.Context, _ string, headers http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+	d.mu.Lock()
+	d.callCount++
+	call := d.callCount
+	d.dialHeaders = append(d.dialHeaders, cloneHeader(headers))
+	hsFn := d.nextHeaders
+	connFn := d.nextConn
+	d.mu.Unlock()
+	var hs http.Header
+	if hsFn != nil {
+		hs = hsFn(call)
+	}
+	var conn openAIWSClientConn
+	if connFn != nil {
+		conn = connFn(call)
+	}
+	return conn, http.StatusSwitchingProtocols, hs, nil
+}
+
+func TestCodexWSTransport_ReusedSocketDoesNotReplayStaleSetCookie(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	targetURL, err := url.Parse("https://chatgpt.com/backend-api/codex/responses")
+	require.NoError(t, err)
+
+	runBranch := func(t *testing.T, name string, turn2Events [][]byte, expectErrStatus int) {
+		t.Run(name, func(t *testing.T) {
+			accountID := int64(7401)
+			if expectErrStatus > 0 {
+				accountID = 7402
+			}
+			account := &Account{
+				ID:          accountID,
+				Name:        "oauth-cookie-noreplay",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Concurrency: 4,
+				Credentials: map[string]any{"access_token": "tok-cookie", "chatgpt_account_id": "acct-cookie"},
+				Extra:       map[string]any{"openai_oauth_responses_websockets_v2_enabled": true},
+			}
+			t.Cleanup(func() {
+				defaultCodexCookieStore.mu.Lock()
+				delete(defaultCodexCookieStore.byAcct, accountID)
+				defaultCodexCookieStore.mu.Unlock()
+			})
+
+			var mu sync.Mutex
+			var conns []*openAIWSReaderLoopCaptureConn
+			dialer := &custom7HeaderCapturingWSDialer{
+				nextHeaders: func(call int) http.Header {
+					h := http.Header{}
+					if call == 1 {
+						h.Add("Set-Cookie", "__oailb=lb-1; Path=/; Max-Age=60")
+						h.Set(openAICodexTurnStateHeader, "ts-sock-1")
+					}
+					return h
+				},
+				nextConn: func(call int) openAIWSClientConn {
+					conn := newOpenAIWSReaderLoopCaptureConn()
+					mu.Lock()
+					conns = append(conns, conn)
+					mu.Unlock()
+					conn.onWrite = func(turnIdx int) {
+						if call == 1 && turnIdx == 1 {
+							conn.readCh <- []byte(`{"type":"response.created","response":{"id":"resp_ck_1","status":"in_progress"}}`)
+							conn.readCh <- []byte(`{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a1","annotations":[]}]}}`)
+							conn.readCh <- []byte(`{"type":"response.completed","response":{"id":"resp_ck_1","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a1","annotations":[]}]}],"usage":{"input_tokens":5,"output_tokens":3}}}`)
+							return
+						}
+						if call == 1 && turnIdx == 2 {
+							for _, ev := range turn2Events {
+								conn.readCh <- ev
+							}
+							return
+						}
+						conn.readCh <- []byte(`{"type":"response.created","response":{"id":"resp_ck_3","status":"in_progress"}}`)
+						conn.readCh <- []byte(`{"type":"response.completed","response":{"id":"resp_ck_3","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}`)
+					}
+					return conn
+				},
+			}
+
+			wsTransport := newOpenAICodexWSTransport(2*time.Second, 2*time.Second, 2*time.Second)
+			wsTransport.dialer = dialer
+			defer wsTransport.Close()
+
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.Gateway.OpenAIWS.HTTPAutoUpgradeEnabled = true
+			svc := &OpenAIGatewayService{
+				cfg:              cfg,
+				httpUpstream:     &httpUpstreamRecorder{},
+				cache:            &stubGatewayCache{},
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector:    NewCodexToolCorrector(),
+				codexWSTransport: wsTransport,
+			}
+
+			makeReq := func(sessionID, body string) *http.Request {
+				req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodPost, targetURL.String(), strings.NewReader(body))
+				require.NoError(t, reqErr)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("User-Agent", "codex_cli_rs/0.167.0")
+				req.Header.Set("session_id", sessionID)
+				return req
+			}
+
+			// Turn 1: dials sock-1, records __oailb=lb-1 from handshake, preserves X-Codex-Turn-State.
+			turn1Body := `{"model":"gpt-5.4","stream":true,"instructions":"sys","prompt_cache_key":"pck-ck","input":[{"type":"message","role":"user","content":"q1"}]}`
+			resp1, err := svc.doOpenAIUpstream(makeReq("sess-ck-1", turn1Body), "", account)
+			require.NoError(t, err)
+			require.NotNil(t, resp1)
+			_, _ = io.ReadAll(resp1.Body)
+			_ = resp1.Body.Close()
+			require.Empty(t, resp1.Header.Values("Set-Cookie"), "filtered handshake headers must not retain Set-Cookie")
+			require.Equal(t, "ts-sock-1", resp1.Header.Get(openAICodexTurnStateHeader), "X-Codex-Turn-State must stay preserved")
+
+			// Concurrent HTTP request updates account cookie to newer __oailb=lb-2.
+			concurrentReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, targetURL.String(), nil)
+			require.NoError(t, err)
+			recordCodexCookiesFromResponse(account, concurrentReq, &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Set-Cookie": []string{"__oailb=lb-2; Path=/; Max-Age=60"}},
+			})
+
+			// Turn 2: reuses sock-1 (either normal SSE stream or synthetic error response).
+			turn2Body := `{"model":"gpt-5.4","stream":true,"instructions":"sys","prompt_cache_key":"pck-ck","input":[{"type":"message","role":"user","content":"q1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a1"}]},{"type":"message","role":"user","content":"q2"}]}`
+			resp2, err := svc.doOpenAIUpstream(makeReq("sess-ck-1", turn2Body), "", account)
+			require.NoError(t, err)
+			require.NotNil(t, resp2)
+			_, _ = io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			if expectErrStatus > 0 {
+				require.Equal(t, expectErrStatus, resp2.StatusCode)
+			} else {
+				require.Equal(t, http.StatusOK, resp2.StatusCode)
+			}
+			require.Empty(t, resp2.Header.Values("Set-Cookie"), "reused WS turn must never replay stale Set-Cookie")
+
+			// New connection (different session) must send the newer __oailb=lb-2, never overwritten by stale lb-1.
+			resp3, err := svc.doOpenAIUpstream(makeReq("sess-ck-2", turn1Body), "", account)
+			require.NoError(t, err)
+			require.NotNil(t, resp3)
+			_, _ = io.ReadAll(resp3.Body)
+			_ = resp3.Body.Close()
+
+			dialer.mu.Lock()
+			require.Len(t, dialer.dialHeaders, 2)
+			secondDialCookie := dialer.dialHeaders[1].Get("Cookie")
+			dialer.mu.Unlock()
+			mu.Lock()
+			require.Len(t, conns, 2)
+			conn1 := conns[0]
+			mu.Unlock()
+			conn1.mu.Lock()
+			require.Len(t, conn1.writes, 2, "Turn 2 must have reused sock-1")
+			conn1.mu.Unlock()
+			require.Contains(t, secondDialCookie, "__oailb=lb-2")
+			require.NotContains(t, secondDialCookie, "__oailb=lb-1")
+		})
+	}
+
+	runBranch(t, "reused_normal_sse_stream", [][]byte{
+		[]byte(`{"type":"response.created","response":{"id":"resp_ck_2","status":"in_progress"}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_ck_2","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}`),
+	}, 0)
+
+	runBranch(t, "reused_synthetic_error_response", [][]byte{
+		[]byte(`{"type":"error","status":503,"error":{"type":"server_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+	}, http.StatusServiceUnavailable)
+}
+
+func TestOpenAIWSV2Passthrough_AppliesAndRecordsCodexCookies(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const accountID int64 = 7411
+	account := &Account{
+		ID:          accountID,
+		Name:        "oauth-ws-passthrough-cookie",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-pt-cookie", "chatgpt_account_id": "acct-pt-cookie"},
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"openai_oauth_responses_websockets_v2_mode":    OpenAIWSIngressModePassthrough,
+		},
+	}
+	t.Cleanup(func() {
+		defaultCodexCookieStore.mu.Lock()
+		delete(defaultCodexCookieStore.byAcct, accountID)
+		defaultCodexCookieStore.mu.Unlock()
+	})
+
+	// Seed an initial account cookie before passthrough dials upstream.
+	seedReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", nil)
+	require.NoError(t, err)
+	recordCodexCookiesFromResponse(account, seedReq, &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Set-Cookie": []string{"__oailb=seed-pt-1; Path=/; Max-Age=60"}},
+	})
+
+	upstream := newStagedPassthroughConn()
+	dialer := &custom7HeaderCapturingWSDialer{
+		nextHeaders: func(_ int) http.Header {
+			return http.Header{
+				"Set-Cookie": []string{"__oailb=fresh-pt-2; Path=/; Max-Age=60"},
+			}
+		},
+		nextConn: func(_ int) openAIWSClientConn {
+			return upstream
+		},
+	}
+
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	svc.openaiWSPassthroughDialer = dialer
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	server, serverErr := startPassthroughLifecycleServer(t, ctx, svc, account)
+	defer server.Close()
+
+	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &coderws.DialOptions{
+		HTTPHeader: http.Header{"User-Agent": []string{"codex_cli_rs/0.167.0"}},
+	})
+	require.NoError(t, err)
+	defer func() { _ = client.CloseNow() }()
+
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"hi"}]}`)))
+	<-upstream.writes
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_pt_ck_1","model":"gpt-5.4","output":[],"usage":{"input_tokens":3,"output_tokens":1}}}`)
+	_, ev, err := client.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(ev, "type").String())
+	_ = client.Close(coderws.StatusNormalClosure, "done")
+	select {
+	case <-serverErr:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for passthrough handler exit")
+	}
+
+	dialer.mu.Lock()
+	require.Len(t, dialer.dialHeaders, 1)
+	outboundCookie := dialer.dialHeaders[0].Get("Cookie")
+	dialer.mu.Unlock()
+	require.Contains(t, outboundCookie, "__oailb=seed-pt-1", "passthrough WS dial must carry account cookies")
+
+	// Verify handshake Set-Cookie updated defaultCodexCookieStore for the account.
+	probeHeaders := make(http.Header)
+	applyCodexCookiesToWSHeaders(account, "wss://chatgpt.com/backend-api/codex/responses", probeHeaders)
+	require.Contains(t, probeHeaders.Get("Cookie"), "__oailb=fresh-pt-2")
+	require.NotContains(t, probeHeaders.Get("Cookie"), "__oailb=seed-pt-1")
+}
