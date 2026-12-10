@@ -2242,3 +2242,265 @@ func TestOpenAIWSV2Passthrough_AppliesAndRecordsCodexCookies(t *testing.T) {
 	require.Contains(t, probeHeaders.Get("Cookie"), "__oailb=fresh-pt-2")
 	require.NotContains(t, probeHeaders.Get("Cookie"), "__oailb=seed-pt-1")
 }
+
+func TestNormalizeOpenAIOAuthCodexReasoningReplay_MatchesCodexTransformAndSkipsCompact(t *testing.T) {
+	oauthAcct := &Account{ID: 7420, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	body := []byte(`{"type":"response.create","model":"gpt-5.4","store":false,"input":[` +
+		`{"type":"message","role":"user","content":"hello"},` +
+		`{"type":"reasoning","id":"rs_with_enc","call_id":"call_r1","encrypted_content":"enc_blob_1"},` +
+		`{"type":"reasoning","id":"rs_no_enc","summary":null},` +
+		`{"type":"item_reference","id":" rs_ref_drop "},` +
+		`{"type":"item_reference","id":"ctco_keep"}` +
+		`]}`)
+
+	// Non-compact OAuth WS & OAuth HTTP passthrough path.
+	normalized, changed, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, oauthAcct, openAIResponsesCompatibilityOptions{})
+	require.NoError(t, err)
+	require.True(t, changed)
+	items := gjson.GetBytes(normalized, "input").Array()
+	require.Len(t, items, 4, "item_reference(rs_*) must be removed while both reasoning items and non-rs_ reference stay")
+
+	// Item 1: reasoning with encrypted_content keeps item + encrypted_content, strips id/call_id, backfills summary: [].
+	require.Equal(t, "reasoning", items[1].Get("type").String())
+	require.False(t, items[1].Get("id").Exists())
+	require.False(t, items[1].Get("call_id").Exists())
+	require.Equal(t, "enc_blob_1", items[1].Get("encrypted_content").String())
+	require.True(t, items[1].Get("summary").IsArray())
+	require.Empty(t, items[1].Get("summary").Array())
+
+	// Item 2: reasoning without encrypted_content is KEPT (never dropped like API-key path), strips id, backfills summary: [].
+	require.Equal(t, "reasoning", items[2].Get("type").String())
+	require.False(t, items[2].Get("id").Exists())
+	require.True(t, items[2].Get("summary").IsArray())
+	require.Empty(t, items[2].Get("summary").Array())
+
+	// Item 3: non-rs_ item_reference preserved.
+	require.Equal(t, "item_reference", items[3].Get("type").String())
+	require.Equal(t, "ctco_keep", items[3].Get("id").String())
+
+	// Compare reasoning item output against openai_codex_transform.go (filterCodexInputWithOptions).
+	var transformInput []any
+	require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(body, "input").Raw), &transformInput))
+	transformed := filterCodexInputWithOptions(transformInput, codexInputFilterOptions{PreserveReferences: true})
+	var expectedReasoning []map[string]any
+	for _, it := range transformed {
+		if m, ok := it.(map[string]any); ok && m["type"] == "reasoning" {
+			expectedReasoning = append(expectedReasoning, m)
+		}
+	}
+	require.Len(t, expectedReasoning, 2)
+	for i, want := range expectedReasoning {
+		var got map[string]any
+		require.NoError(t, json.Unmarshal([]byte(items[i+1].Raw), &got))
+		require.Equal(t, want, got, "reasoning item %d must match openai_codex_transform.go contract", i)
+	}
+
+	// Idempotent on second pass.
+	again, changedAgain, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(normalized, oauthAcct, openAIResponsesCompatibilityOptions{})
+	require.NoError(t, err)
+	require.False(t, changedAgain)
+	require.Equal(t, string(normalized), string(again))
+
+	// Decoded fallback (duplicate JSON object key) follows the same shared item rule.
+	dupKeyBody := []byte(`{"type":"response.create","model":"gpt-5.4","store":false,"input":[{"type":"reasoning","id":"rs_dup","id":"rs_dup2","call_id":"call_dup","encrypted_content":"enc_dup"},{"type":"item_reference","id":"rs_dup_ref"}]}`)
+	dupOut, dupChanged, err := normalizeOpenAIOAuthCodexReasoningReplay(dupKeyBody)
+	require.NoError(t, err)
+	require.True(t, dupChanged)
+	dupItems := gjson.GetBytes(dupOut, "input").Array()
+	require.Len(t, dupItems, 1)
+	require.False(t, dupItems[0].Get("id").Exists())
+	require.False(t, dupItems[0].Get("call_id").Exists())
+	require.Equal(t, "enc_dup", dupItems[0].Get("encrypted_content").String())
+	require.True(t, dupItems[0].Get("summary").IsArray())
+
+	// Compact: true must skip OAuth reasoning strip.
+	compactOut, _, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, oauthAcct, openAIResponsesCompatibilityOptions{Compact: true})
+	require.NoError(t, err)
+	require.Equal(t, "rs_with_enc", gjson.GetBytes(compactOut, "input.1.id").String())
+	require.Equal(t, " rs_ref_drop ", gjson.GetBytes(compactOut, "input.3.id").String())
+}
+
+func TestOpenAIWSIngress_CrossAccountLineageStripRemovesResidualReasoningID(t *testing.T) {
+	oauthAcctB := &Account{ID: 7432, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	encA := "enc_owned_by_account_7431_for_custom7"
+	digestA := openAIEncryptedContentDigest(encA)
+	defaultOpenAIEncryptedContentOwners.record(digestA, 7431, time.Hour)
+
+	rawClientPayload := []byte(fmt.Sprintf(
+		`{"type":"response.create","model":"gpt-5.4","store":false,"input":[`+
+			`{"type":"message","role":"user","content":"turn1"},`+
+			`{"type":"reasoning","id":"rs_1","call_id":"call_r","encrypted_content":%q},`+
+			`{"type":"message","role":"user","content":"turn2"}`+
+			`]}`,
+		encA,
+	))
+
+	// Path 1: OAuth ingress normalization strips rs_* at entry, so subsequent
+	// cross-account encrypted_content stripping leaves zero rs_* IDs naturally
+	// without any second defensive pass.
+	normalizedPayload, normChanged, err := normalizeOpenAIResponsesCompatibilityBodyWithOptions(rawClientPayload, oauthAcctB, openAIResponsesCompatibilityOptions{})
+	require.NoError(t, err)
+	require.True(t, normChanged)
+
+	foreignSet := collectKnownForeignEncryptedContentDigests(normalizedPayload, oauthAcctB.ID)
+	require.Contains(t, foreignSet, digestA)
+
+	stripped, strippedCount, err := stripOpenAIInvalidEncryptedContentRaw(normalizedPayload, foreignSet)
+	require.NoError(t, err)
+	require.Equal(t, 1, strippedCount)
+	require.NotContains(t, string(stripped), "rs_1")
+	require.NotContains(t, string(stripped), "encrypted_content")
+	require.Equal(t, "reasoning", gjson.GetBytes(stripped, "input.1.type").String())
+	require.False(t, gjson.GetBytes(stripped, "input.1.id").Exists())
+	require.False(t, gjson.GetBytes(stripped, "input.1.call_id").Exists())
+	require.True(t, gjson.GetBytes(stripped, "input.1.summary").IsArray())
+
+	// Path 2: replayCollector output normalized at source for OAuth Codex leaves
+	// zero rs_* IDs after subsequent cross-account lineage stripping too.
+	collector := &openAIWSToolCallReplayCollector{}
+	collector.AddEvent("response.completed", []byte(fmt.Sprintf(
+		`{"type":"response.completed","response":{"id":"resp_a","output":[`+
+			`{"type":"reasoning","id":"rs_1","call_id":"call_r","encrypted_content":%q},`+
+			`{"type":"message","id":"msg_a","role":"assistant","content":[{"type":"output_text","text":"ok"}]}`+
+			`]}}`,
+		encA,
+	)))
+	sourceItems, sourceChanged := normalizeOpenAIOAuthCodexReasoningReplayItems(collector.AllItems())
+	require.True(t, sourceChanged)
+	require.Len(t, sourceItems, 2)
+
+	strippedItems, n := stripOpenAIInvalidEncryptedContentFromReplayItems(sourceItems, foreignSet)
+	require.Equal(t, 1, n)
+	require.Len(t, strippedItems, 2)
+	require.NotContains(t, string(strippedItems[0]), "rs_1")
+	require.NotContains(t, string(strippedItems[0]), "encrypted_content")
+	require.False(t, gjson.GetBytes(strippedItems[0], "id").Exists())
+	require.False(t, gjson.GetBytes(strippedItems[0], "call_id").Exists())
+	require.True(t, gjson.GetBytes(strippedItems[0], "summary").IsArray())
+}
+
+func TestOpenAIWSIngress_BareErrorFrameTerminatesTurnImmediatelyAndMarksBroken(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := newWSFailLoudTestConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	// Long read timeout to prove the turn exits immediately on bare error instead of waiting for read timeout.
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 30
+
+	conn1 := newOpenAIWSReaderLoopCaptureConn()
+	conn1.onWrite = func(_ int) {
+		// Upstream sends ONLY a bare error event and keeps socket open without response.failed.
+		conn1.readCh <- []byte(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_request","message":"bad input item"}}`)
+	}
+	conn2 := newOpenAIWSReaderLoopCaptureConn()
+	conn2.onWrite = func(_ int) {
+		conn2.readCh <- []byte(`{"type":"response.completed","response":{"id":"resp_after_bare_err","model":"gpt-5.4","usage":{"input_tokens":5,"output_tokens":2}}}`)
+	}
+
+	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{conn1, conn2}}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(dialer)
+
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     &httpUpstreamRecorder{},
+		cache:            &stubGatewayCache{},
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+		openaiWSPool:     pool,
+	}
+	account := &Account{
+		ID:          7440,
+		Name:        "oauth-bare-error-exit",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"access_token": "tok-bare-err", "chatgpt_account_id": "acct-bare-err"},
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"openai_oauth_responses_websockets_v2_mode":    OpenAIWSIngressModeCtxPool,
+		},
+	}
+
+	afterTurnCh := make(chan int, 4)
+	hooks := &OpenAIWSIngressHooks{
+		AfterTurn: func(turn int, _ *OpenAIForwardResult, _ error) {
+			afterTurnCh <- turn
+		},
+	}
+
+	serverErrCh := make(chan error, 1)
+	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, acceptErr := coderws.Accept(w, r, nil)
+		if acceptErr != nil {
+			serverErrCh <- acceptErr
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, firstMsg, readErr := ReadOpenAIWSClientMessage(r.Context(), conn, 3*time.Second, coderws.StatusPolicyViolation, "missing first")
+		if readErr != nil {
+			serverErrCh <- readErr
+			return
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = r
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), c, conn, account, "tok-bare-err", firstMsg, hooks)
+	}))
+	defer wsServer.Close()
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), &coderws.DialOptions{
+		HTTPHeader: http.Header{"User-Agent": []string{"codex_cli_rs/0.167.0"}},
+	})
+	cancelDial()
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	// Turn 1: triggers bare error frame without response.failed.
+	writeCtx1, cancelWrite1 := context.WithTimeout(context.Background(), 3*time.Second)
+	require.NoError(t, clientConn.Write(writeCtx1, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"bad"}]}`)))
+	cancelWrite1()
+
+	readCtx1, cancelRead1 := context.WithTimeout(context.Background(), 3*time.Second)
+	_, errFrame, err := clientConn.Read(readCtx1)
+	cancelRead1()
+	require.NoError(t, err)
+	require.Equal(t, "error", gjson.GetBytes(errFrame, "type").String())
+	require.Equal(t, "invalid_request_error", gjson.GetBytes(errFrame, "error.type").String())
+
+	// Turn 1 must finish and fire AfterTurn immediately (well under 30s read timeout) and close conn1.
+	select {
+	case finishedTurn := <-afterTurnCh:
+		require.Equal(t, 1, finishedTurn)
+	case <-time.After(2 * time.Second):
+		t.Fatal("bare error frame hung turn instead of releasing slots immediately")
+	}
+	select {
+	case <-conn1.closeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("non-previous_response_not_found bare error must MarkBroken and close upstream socket")
+	}
+
+	// Turn 2 on the same client WS must dial a fresh healthy socket conn2 and complete cleanly.
+	writeCtx2, cancelWrite2 := context.WithTimeout(context.Background(), 3*time.Second)
+	require.NoError(t, clientConn.Write(writeCtx2, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"good"}]}`)))
+	cancelWrite2()
+
+	readCtx2, cancelRead2 := context.WithTimeout(context.Background(), 3*time.Second)
+	_, okFrame, err := clientConn.Read(readCtx2)
+	cancelRead2()
+	require.NoError(t, err)
+	require.Equal(t, "response.completed", gjson.GetBytes(okFrame, "type").String())
+	require.Equal(t, "resp_after_bare_err", gjson.GetBytes(okFrame, "response.id").String())
+	require.Equal(t, 2, dialer.DialCount(), "Turn 2 after broken bare-error socket must dial fresh upstream socket")
+
+	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
+	select {
+	case <-serverErrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ingress handler exit")
+	}
+}
