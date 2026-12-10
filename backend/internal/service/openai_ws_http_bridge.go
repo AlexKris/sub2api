@@ -740,11 +740,17 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			Duration:                      time.Since(turnStart),
 			FirstTokenMs:                  firstTokenMs,
 		}
-		if replayInput := replayCollector.Items(); len(replayInput) > 0 {
+		replayInput := replayCollector.Items()
+		allItems := replayCollector.AllItems()
+		if account != nil && account.UsesOpenAICodexProtocol() {
+			replayInput, _ = normalizeOpenAIOAuthCodexReasoningReplayItems(replayInput)
+			allItems, _ = normalizeOpenAIOAuthCodexReasoningReplayItems(allItems)
+		}
+		if len(replayInput) > 0 {
 			result.wsReplayInput = replayInput
 			result.wsReplayInputExists = true
 		}
-		result.wsAccountFailoverReplayInput = replayCollector.AllItems()
+		result.wsAccountFailoverReplayInput = allItems
 		if imageCount > 0 {
 			result.ImageCount = imageCount
 			result.ImageSize = imageSizeTier

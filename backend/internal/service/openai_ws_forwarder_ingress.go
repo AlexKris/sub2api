@@ -19,6 +19,13 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+const (
+	// openAIWSRelayedErrorFollowupTimeout bounds how long ingress WS waits after
+	// relaying a non-previous_response_not_found error frame for an immediately
+	// paired response.failed before marking the lease broken and ending the turn.
+	openAIWSRelayedErrorFollowupTimeout = 50 * time.Millisecond
+)
+
 type openAIWSRejectedFieldRetryError struct {
 	body   []byte
 	reason string
@@ -1262,9 +1269,102 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 		}
+		var errorTerminalDeadline time.Time
+		finishTurn := func(terminalEvent string, isTerminal bool) *OpenAIForwardResult {
+			// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
+			if clientDisconnected {
+				lease.MarkBroken()
+			}
+			firstTokenMsValue := -1
+			if firstTokenMs != nil {
+				firstTokenMsValue = *firstTokenMs
+			}
+			if debugEnabled {
+				logOpenAIWSModeDebug(
+					"ingress_ws_turn_completed account_id=%d turn=%d conn_id=%s response_id=%s duration_ms=%d events=%d token_events=%d terminal_events=%d first_event=%s last_event=%s first_token_ms=%d client_disconnected=%v",
+					account.ID,
+					turn,
+					truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
+					truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
+					time.Since(turnStart).Milliseconds(),
+					eventCount,
+					tokenEventCount,
+					terminalEventCount,
+					truncateOpenAIWSLogValue(firstEventType, openAIWSLogValueMaxLen),
+					truncateOpenAIWSLogValue(lastEventType, openAIWSLogValueMaxLen),
+					firstTokenMsValue,
+					clientDisconnected,
+				)
+			}
+			imageCount := imageCounter.Count()
+			result := &OpenAIForwardResult{
+				RequestID:                     responseID,
+				Usage:                         usage,
+				Model:                         originalModel,
+				UpstreamModel:                 mappedModel,
+				UpstreamResponseModel:         responseModelObserver.Model(),
+				UpstreamResponseModelConflict: responseModelObserver.Conflict(),
+				UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
+				ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(payload)),
+				ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(payload, mappedModel, originalModel), payload, mappedModel),
+				RequestedReasoningEffort:      requestedReasoningEffort,
+				Stream:                        reqStream,
+				OpenAIWSMode:                  true,
+				UpstreamTerminalEvent:         terminalEvent,
+				ResponseHeaders:               lease.HandshakeHeaders(),
+				Duration:                      time.Since(turnStart),
+				FirstTokenMs:                  firstTokenMs,
+			}
+			if isTerminal {
+				allItems := replayCollector.AllItems()
+				useAllForReplay := account.IsOpenAIOAuthLike() && lease.initializedWithoutWebSearch()
+				replayInput := replayCollector.Items()
+				if useAllForReplay {
+					// Keep complete output while search activation can require a new socket.
+					replayInput = allItems
+				}
+				result.wsReplayOutputsComplete = len(allItems) == len(replayInput)
+				if account.UsesOpenAICodexProtocol() {
+					allItems, _ = normalizeOpenAIOAuthCodexReasoningReplayItems(allItems)
+					if useAllForReplay {
+						replayInput = allItems
+					} else {
+						replayInput, _ = normalizeOpenAIOAuthCodexReasoningReplayItems(replayInput)
+					}
+				}
+				if len(replayInput) > 0 {
+					result.wsReplayInput = replayInput
+					result.wsReplayInputExists = true
+				}
+				result.wsAccountFailoverReplayInput = allItems
+			}
+			if imageCount > 0 {
+				result.ImageCount = imageCount
+				result.ImageSize = imageSizeTier
+				result.ImageInputSize = imageInputSize
+				result.ImageOutputSizes = imageCounter.Sizes()
+				result.BillingModel = imageBillingModel
+			}
+			return result
+		}
 		for {
-			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
+			readTimeout := s.openAIWSReadTimeout()
+			if !errorTerminalDeadline.IsZero() {
+				remaining := time.Until(errorTerminalDeadline)
+				if remaining <= 0 {
+					lease.MarkBroken()
+					return finishTurn("error", false), nil
+				}
+				if readTimeout <= 0 || remaining < readTimeout {
+					readTimeout = remaining
+				}
+			}
+			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, readTimeout)
 			if readErr != nil {
+				if !errorTerminalDeadline.IsZero() && ctx.Err() == nil {
+					lease.MarkBroken()
+					return finishTurn("error", false), nil
+				}
 				lease.MarkBroken()
 				return nil, wrapOpenAIWSIngressTurnError(
 					"read_upstream",
@@ -1483,12 +1583,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					lease.MarkBroken()
 					return nil, s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), upstreamMessage, errMsgRaw)
 				}
-				// Upstreams often return a bare previous_response_not_found error event
-				// and keep the socket open without a subsequent response.failed. End the
-				// turn right after relaying the error so slots release and the client can
-				// immediately retry with full input on the same socket.
+				// Upstreams often return a bare error event (such as previous_response_not_found
+				// or invalid_request_error) and keep the socket open without a subsequent
+				// response.failed. Keep previous_response_not_found on the healthy socket for
+				// immediate same-connection retry; for all other relayed error events, allow a
+				// brief 50ms window for an immediately paired response.failed (preserving socket
+				// reuse when the upstream sends the standard pair) and otherwise mark the lease
+				// broken and end the turn so slots release instead of hanging until timeout.
 				if fallbackReason == openAIWSIngressStagePreviousResponseNotFound {
 					terminateOnRelayedError = true
+				} else if errorTerminalDeadline.IsZero() {
+					errorTerminalDeadline = time.Now().Add(openAIWSRelayedErrorFollowupTimeout)
 				}
 			}
 			isTokenEvent := isOpenAIWSTokenEvent(eventType)
@@ -1588,71 +1693,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if isTerminalEvent {
 					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				}
-				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
-				if clientDisconnected {
-					lease.MarkBroken()
-				}
-				firstTokenMsValue := -1
-				if firstTokenMs != nil {
-					firstTokenMsValue = *firstTokenMs
-				}
-				if debugEnabled {
-					logOpenAIWSModeDebug(
-						"ingress_ws_turn_completed account_id=%d turn=%d conn_id=%s response_id=%s duration_ms=%d events=%d token_events=%d terminal_events=%d first_event=%s last_event=%s first_token_ms=%d client_disconnected=%v",
-						account.ID,
-						turn,
-						truncateOpenAIWSLogValue(lease.ConnID(), openAIWSIDValueMaxLen),
-						truncateOpenAIWSLogValue(responseID, openAIWSIDValueMaxLen),
-						time.Since(turnStart).Milliseconds(),
-						eventCount,
-						tokenEventCount,
-						terminalEventCount,
-						truncateOpenAIWSLogValue(firstEventType, openAIWSLogValueMaxLen),
-						truncateOpenAIWSLogValue(lastEventType, openAIWSLogValueMaxLen),
-						firstTokenMsValue,
-						clientDisconnected,
-					)
-				}
-				imageCount := imageCounter.Count()
-				result := &OpenAIForwardResult{
-					RequestID:                     responseID,
-					Usage:                         usage,
-					Model:                         originalModel,
-					UpstreamModel:                 mappedModel,
-					UpstreamResponseModel:         responseModelObserver.Model(),
-					UpstreamResponseModelConflict: responseModelObserver.Conflict(),
-					UpstreamResponseServiceTier:   responseModelObserver.ServiceTier(),
-					ServiceTier:                   resolvedOpenAIUpstreamServiceTierFromObserver(responseModelObserver, extractOpenAIServiceTierFromBody(payload)),
-					ReasoningEffort:               ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(payload, mappedModel, originalModel), payload, mappedModel),
-					RequestedReasoningEffort:      requestedReasoningEffort,
-					Stream:                        reqStream,
-					OpenAIWSMode:                  true,
-					UpstreamTerminalEvent:         terminalEvent,
-					ResponseHeaders:               lease.HandshakeHeaders(),
-					Duration:                      time.Since(turnStart),
-					FirstTokenMs:                  firstTokenMs,
-				}
-				if isTerminalEvent {
-					replayInput := replayCollector.Items()
-					if account.IsOpenAIOAuthLike() && lease.initializedWithoutWebSearch() {
-						// Keep complete output while search activation can require a new socket.
-						replayInput = replayCollector.AllItems()
-					}
-					result.wsReplayOutputsComplete = len(replayCollector.AllItems()) == len(replayInput)
-					if len(replayInput) > 0 {
-						result.wsReplayInput = replayInput
-						result.wsReplayInputExists = true
-					}
-					result.wsAccountFailoverReplayInput = replayCollector.AllItems()
-				}
-				if imageCount > 0 {
-					result.ImageCount = imageCount
-					result.ImageSize = imageSizeTier
-					result.ImageInputSize = imageInputSize
-					result.ImageOutputSizes = imageCounter.Sizes()
-					result.BillingModel = imageBillingModel
-				}
-				return result, nil
+				return finishTurn(terminalEvent, isTerminalEvent), nil
 			}
 		}
 	}
@@ -2449,7 +2490,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return errors.New("websocket turn result is nil")
 		}
 		responseID := strings.TrimSpace(result.RequestID)
-		lastTurnResponseID = responseID
+		if responseID != "" || result.UpstreamTerminalEvent != "error" {
+			lastTurnResponseID = responseID
+		}
 		if contextWindowBoundary.WindowID != "" {
 			lastTurnWindowID = contextWindowBoundary.WindowID
 		}
@@ -2487,12 +2530,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			lastTurnPayload = nil
 		}
 
+		if sessionLease != nil && sessionLease.conn != nil && sessionLease.conn.isClosed() {
+			resetSessionLease(false)
+			connID = ""
+		}
 		if responseID != "" && stateStore != nil {
 			ttl := s.openAIWSResponseStickyTTL()
 			logOpenAIWSBindResponseAccountWarn(groupID, account.ID, responseID, stateStore.BindResponseAccount(ctx, groupID, responseID, account.ID, ttl))
-			stateStore.BindResponseConn(responseID, connID, ttl)
+			if connID != "" {
+				stateStore.BindResponseConn(responseID, connID, ttl)
+			}
 		}
-		if stateStore != nil && storeDisabled && sessionHash != "" {
+		if stateStore != nil && storeDisabled && sessionHash != "" && connID != "" {
 			stateStore.BindSessionConn(groupID, sessionHash, connID, s.openAIWSSessionStickyTTL())
 		}
 		if connID != "" {

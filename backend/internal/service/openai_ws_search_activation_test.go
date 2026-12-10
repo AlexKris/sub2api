@@ -156,6 +156,7 @@ func TestOpenAIWSIngressWebSearchActivation(t *testing.T) {
 			if tc.firstOutput != "" {
 				require.Contains(t, string(forwarded), "Run lookup for my original question")
 				require.Contains(t, string(forwarded), "Keep this reasoning")
+				require.False(t, gjson.GetBytes(forwarded, "input.1.id").Exists())
 				require.Contains(t, string(forwarded), "Keep this answer")
 				require.Contains(t, string(forwarded), `"output":"42"`)
 			}

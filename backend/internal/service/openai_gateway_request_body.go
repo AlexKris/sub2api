@@ -1034,6 +1034,211 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body []byte, knownSto
 	return normalized, true, nil
 }
 
+var (
+	codexReasoningNeedle     = []byte("reasoning")
+	codexItemReferenceNeedle = []byte("item_reference")
+)
+
+func normalizeOpenAIOAuthCodexReasoningItemMap(item map[string]any) (changed, keep bool) {
+	typ, _ := item["type"].(string)
+	switch typ {
+	case "item_reference":
+		if id, _ := item["id"].(string); strings.HasPrefix(strings.TrimSpace(id), "rs_") {
+			return true, false
+		}
+		return false, true
+	case "reasoning":
+		if _, hasID := item["id"]; hasID {
+			delete(item, "id")
+			changed = true
+		}
+		if _, hasCallID := item["call_id"]; hasCallID {
+			delete(item, "call_id")
+			changed = true
+		}
+		if summary, ok := item["summary"]; !ok || summary == nil {
+			item["summary"] = []any{}
+			changed = true
+		}
+		return changed, true
+	default:
+		return false, true
+	}
+}
+
+func normalizeOpenAIOAuthCodexReasoningRawItem(raw []byte, res gjson.Result) ([]byte, bool, bool, error) {
+	switch res.Get("type").String() {
+	case "item_reference":
+		if strings.HasPrefix(strings.TrimSpace(res.Get("id").String()), "rs_") {
+			return nil, true, false, nil
+		}
+		return raw, false, true, nil
+	case "reasoning":
+		summary := res.Get("summary")
+		if !res.Get("id").Exists() && !res.Get("call_id").Exists() && summary.Exists() && summary.Type != gjson.Null {
+			return raw, false, true, nil
+		}
+		var decoded map[string]any
+		if err := decodeOpenAIJSONUseNumber(raw, &decoded); err != nil {
+			return raw, false, true, err
+		}
+		changed, keep := normalizeOpenAIOAuthCodexReasoningItemMap(decoded)
+		if !keep {
+			return nil, true, false, nil
+		}
+		if !changed {
+			return raw, false, true, nil
+		}
+		encoded, err := marshalOpenAIUpstreamJSON(decoded)
+		if err != nil {
+			return raw, false, true, err
+		}
+		return encoded, true, true, nil
+	default:
+		return raw, false, true, nil
+	}
+}
+
+// normalizeOpenAIOAuthCodexReasoningReplay aligns non-compact OAuth/Codex WS and
+// passthrough requests with openai_codex_transform.go (#1957): under store=false,
+// keep every reasoning item (preserving encrypted_content/content/summary and all
+// other fields verbatim), strip its id/call_id, backfill summary: [] when absent
+// or null, and drop item_reference entries pointing at rs_* ids.
+func normalizeOpenAIOAuthCodexReasoningReplay(body []byte) ([]byte, bool, error) {
+	if len(body) == 0 || (!bytes.Contains(body, codexReasoningNeedle) && !bytes.Contains(body, codexItemReferenceNeedle)) {
+		return body, false, nil
+	}
+	root := parseRawJSONView(body)
+	input := root.Get("input")
+	if !input.IsArray() {
+		return body, false, nil
+	}
+	if !root.IsObject() || !gjson.ValidBytes(body) || !utf8.Valid(body) || hasDuplicateJSONObjectKeys(root) {
+		return normalizeOpenAIOAuthCodexReasoningReplayDecoded(body)
+	}
+
+	items := make([]string, 0)
+	changed := false
+	fallback := false
+	var itemErr error
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() {
+			items = append(items, item.Raw)
+			return true
+		}
+		if hasDuplicateJSONObjectKeys(item) {
+			fallback = true
+			return false
+		}
+		nextRaw, itemChanged, keep, err := normalizeOpenAIOAuthCodexReasoningRawItem([]byte(item.Raw), item)
+		if err != nil {
+			itemErr = err
+			return false
+		}
+		if itemChanged {
+			changed = true
+		}
+		if !keep {
+			return true
+		}
+		if itemChanged {
+			items = append(items, string(nextRaw))
+		} else {
+			items = append(items, item.Raw)
+		}
+		return true
+	})
+	if fallback {
+		return normalizeOpenAIOAuthCodexReasoningReplayDecoded(body)
+	}
+	if itemErr != nil {
+		return body, false, fmt.Errorf("normalize OAuth Codex reasoning replay: %w", itemErr)
+	}
+	if !changed {
+		return body, false, nil
+	}
+	return replaceOpenAIRawInput(body, input, items), true, nil
+}
+
+func normalizeOpenAIOAuthCodexReasoningReplayDecoded(body []byte) ([]byte, bool, error) {
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return body, false, nil
+	}
+	var reqBody map[string]any
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
+		return body, false, fmt.Errorf("normalize OAuth Codex reasoning replay: %w", err)
+	}
+	items, ok := reqBody["input"].([]any)
+	if !ok {
+		return body, false, nil
+	}
+	filtered := make([]any, 0, len(items))
+	changed := false
+	for _, rawItem := range items {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			filtered = append(filtered, rawItem)
+			continue
+		}
+		itemChanged, keep := normalizeOpenAIOAuthCodexReasoningItemMap(item)
+		if itemChanged {
+			changed = true
+		}
+		if !keep {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	if !changed {
+		return body, false, nil
+	}
+	reqBody["input"] = filtered
+	normalized, err := marshalOpenAIUpstreamJSON(reqBody)
+	if err != nil {
+		return body, false, fmt.Errorf("serialize OAuth Codex reasoning replay: %w", err)
+	}
+	return normalized, true, nil
+}
+
+// normalizeOpenAIOAuthCodexReasoningReplayItems applies the same OAuth Codex
+// reasoning id/call_id strip, summary backfill, and rs_* item_reference removal
+// to cached WS replay item slices.
+func normalizeOpenAIOAuthCodexReasoningReplayItems(items []json.RawMessage) ([]json.RawMessage, bool) {
+	if len(items) == 0 {
+		return items, false
+	}
+	changed := false
+	next := make([]json.RawMessage, 0, len(items))
+	for _, raw := range items {
+		if !bytes.Contains(raw, codexReasoningNeedle) && !bytes.Contains(raw, codexItemReferenceNeedle) {
+			next = append(next, raw)
+			continue
+		}
+		res := parseRawJSONView(raw)
+		if !res.IsObject() {
+			next = append(next, raw)
+			continue
+		}
+		nextRaw, itemChanged, keep, err := normalizeOpenAIOAuthCodexReasoningRawItem(raw, res)
+		if err != nil {
+			next = append(next, raw)
+			continue
+		}
+		if itemChanged {
+			changed = true
+		}
+		if !keep {
+			continue
+		}
+		next = append(next, json.RawMessage(nextRaw))
+	}
+	if !changed {
+		return items, false
+	}
+	return next, true
+}
+
 func normalizeOpenAICodexCompactReasoningEffortForAccount(c *gin.Context, account *Account, body []byte) ([]byte, bool, error) {
 	if account == nil || !account.IsOpenAIOAuthLike() || !isOpenAIResponsesCompactPath(c) {
 		return body, false, nil
@@ -1992,6 +2197,14 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = true
 		}
 		if !opts.Compact {
+			if account.UsesOpenAICodexProtocol() {
+				reasoningBody, reasoningChanged, err := normalizeOpenAIOAuthCodexReasoningReplay(normalized)
+				if err != nil {
+					return body, false, fmt.Errorf("normalize websocket body: %w", err)
+				}
+				normalized = reasoningBody
+				changed = changed || reasoningChanged
+			}
 			webSearchBody, webSearchChanged, err := ensureOpenAIOAuthWebSearchToolForHistoryBody(normalized, responsesLite)
 			if err != nil {
 				return body, false, fmt.Errorf("normalize websocket body: %w", err)
