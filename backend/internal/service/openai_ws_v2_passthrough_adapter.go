@@ -916,9 +916,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2PassthroughAttempt(
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
+		dialHeaders := cloneHeader(headers)
+		applyCodexCookiesToWSHeaders(account, wsURL, dialHeaders)
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
-		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
+		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, dialHeaders, proxyURL)
 		cancelDial()
+		recordCodexCookiesFromWSHeaders(account, wsURL, handshakeHeaders)
 		if err == nil {
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
 			if hsTurnState := extractOpenAICodexTurnState(handshakeHeaders); hsTurnState != "" {

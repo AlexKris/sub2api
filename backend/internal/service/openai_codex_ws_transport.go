@@ -1056,7 +1056,7 @@ func filterCodexWSHandshakeResponseHeaders(hs http.Header) http.Header {
 	for k, vs := range hs {
 		canon := http.CanonicalHeaderKey(k)
 		switch canon {
-		case "Connection", "Upgrade", "Content-Length", "Content-Type":
+		case "Connection", "Upgrade", "Content-Length", "Content-Type", "Set-Cookie":
 			continue
 		}
 		if strings.HasPrefix(canon, "Sec-Websocket-") {
