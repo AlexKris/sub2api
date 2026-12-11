@@ -381,7 +381,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
 		if err == nil && result != nil && result.FirstTokenMs != nil {
-			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(openAIE2ETTFTMs(requestStart, forwardStart, *result.FirstTokenMs)))
 		}
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
@@ -389,11 +389,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			if res == nil {
 				return
 			}
-			stampOpenAIRequestedReasoningEffort(res, c)
+			usageRes := openAIUsageResultWithE2ETiming(res, requestStart, forwardStart)
+			stampOpenAIRequestedReasoningEffort(usageRes, c)
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
 			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
+			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, usageRes)
 			// 池请求按选中平台计量 user×platform 配额（尝试 ctx 携带 resolved 平台）；
 			// 非池保持准入语义不变。
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -402,10 +403,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-			channelUsageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel)
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
+			channelUsageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, usageRes.UpstreamModel)
+			h.submitOpenAIUsageRecordTask(c.Request.Context(), usageRes, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-					Result:             res,
+					Result:             usageRes,
 					APIKey:             apiKey,
 					User:               apiKey.User,
 					Account:            account,

@@ -334,3 +334,224 @@ func TestOpenAIMessagesHTTPStatusFailoverExhaustedIgnoresPassthroughRule(t *test
 	require.NotEqual(t, http.StatusTeapot, rec.Code, "body: %q", body)
 	require.Equal(t, "Upstream service temporarily unavailable", gjson.Get(body, "error.message").String(), "body: %q", body)
 }
+
+type e2eTimingStickyCacheStub struct {
+	service.GatewayCache
+	mu       sync.Mutex
+	sessions map[string]int64
+}
+
+func (c *e2eTimingStickyCacheStub) GetSessionAccountID(_ context.Context, groupID int64, sessionHash string) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id, ok := c.sessions[sessionHash]; ok {
+		return id, nil
+	}
+	return 0, nil
+}
+
+func (c *e2eTimingStickyCacheStub) SetSessionAccountID(_ context.Context, _ int64, sessionHash string, accountID int64, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessions == nil {
+		c.sessions = make(map[string]int64)
+	}
+	c.sessions[sessionHash] = accountID
+	return nil
+}
+
+func (c *e2eTimingStickyCacheStub) RefreshSessionTTL(_ context.Context, _ int64, _ string, _ time.Duration) error {
+	return nil
+}
+
+func (c *e2eTimingStickyCacheStub) DeleteSessionAccountID(_ context.Context, _ int64, sessionHash string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.sessions, sessionHash)
+	return nil
+}
+
+func TestOpenAIUsageResultWithE2ETimingShallowCopy(t *testing.T) {
+	require.Nil(t, openAIUsageResultWithE2ETiming(nil, time.Now(), time.Now()))
+
+	singleTTFT := 25
+	orig := &service.OpenAIForwardResult{
+		Model:        "gpt-5.4",
+		Duration:     40 * time.Millisecond,
+		FirstTokenMs: &singleTTFT,
+	}
+	requestStart := time.Now().Add(-200 * time.Millisecond)
+	forwardStart := requestStart.Add(150 * time.Millisecond)
+
+	usageRes := openAIUsageResultWithE2ETiming(orig, requestStart, forwardStart)
+	require.NotNil(t, usageRes)
+	require.NotSame(t, orig, usageRes)
+	require.NotSame(t, orig.FirstTokenMs, usageRes.FirstTokenMs)
+	require.Equal(t, 40*time.Millisecond, orig.Duration, "must not mutate original result Duration")
+	require.Equal(t, 25, *orig.FirstTokenMs, "must not mutate original result FirstTokenMs")
+	require.GreaterOrEqual(t, usageRes.Duration, 195*time.Millisecond)
+	require.NotNil(t, usageRes.FirstTokenMs)
+	require.Equal(t, 175, *usageRes.FirstTokenMs)
+}
+
+func TestOpenAIHTTPFailover_RecordsE2EUsageTimingWhileKeepingSingleAttemptScheduleTTFT(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+
+	const (
+		attempt1Delay = 160 * time.Millisecond
+		attempt2Delay = 20 * time.Millisecond
+		// Threshold sits strictly between single-attempt TTFT (~20ms) and E2E TTFT (>=180ms).
+		stickyEscapeThresholdMs = 100
+	)
+
+	endpoints := []struct {
+		name     string
+		path     string
+		body     string
+		register func(r *gin.Engine, h *OpenAIGatewayHandler)
+	}{
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: `{"model":"gpt-5.4","prompt_cache_key":"pck-e2e-resp","input":"hello","stream":true}`,
+			register: func(r *gin.Engine, h *OpenAIGatewayHandler) {
+				r.POST("/v1/responses", h.Responses)
+			},
+		},
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: `{"model":"gpt-5.4","max_tokens":32,"metadata":{"user_id":"user-e2e-msg"},"messages":[{"role":"user","content":"hello"}],"stream":true}`,
+			register: func(r *gin.Engine, h *OpenAIGatewayHandler) {
+				r.POST("/v1/messages", h.Messages)
+			},
+		},
+		{
+			name: "chat_completions",
+			path: "/v1/chat/completions",
+			body: `{"model":"gpt-5.4","prompt_cache_key":"pck-e2e-chat","messages":[{"role":"user","content":"hello"}],"stream":true}`,
+			register: func(r *gin.Engine, h *OpenAIGatewayHandler) {
+				r.POST("/v1/chat/completions", h.ChatCompletions)
+			},
+		},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			groupID := int64(9301)
+			accounts := preContentAccounts(2)
+			repo := &grokCredentialHandlerRepo{accounts: accounts, missingOnGet: map[int64]bool{}}
+			usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
+			stickyCache := &e2eTimingStickyCacheStub{}
+
+			upstream := &preContentFailoverUpstream{
+				respond: func(call int) (*http.Response, error) {
+					if call == 1 {
+						// Attempt 1 stalls before failing with 503 overload (streaming pre-content overload on chat too).
+						pr, pw := io.Pipe()
+						go func() {
+							_, _ = io.WriteString(pw, preContentHandlerCreated)
+							time.Sleep(attempt1Delay)
+							_, _ = io.WriteString(pw, `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}}`+"\n\n")
+							_ = pw.Close()
+						}()
+						return preContentSSEResponse(pr), nil
+					}
+					// Attempt 2 (and sticky Request 2) emits semantic output quickly after attempt2Delay.
+					pr, pw := io.Pipe()
+					go func() {
+						_, _ = io.WriteString(pw, preContentHandlerCreated)
+						time.Sleep(attempt2Delay)
+						_, _ = io.WriteString(pw, `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`+"\n\n")
+						_, _ = io.WriteString(pw, `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"ok"}`+"\n\n")
+						_, _ = io.WriteString(pw, `data: {"type":"response.completed","response":{"id":"resp_ok","object":"response","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}`+"\n\n")
+						_ = pw.Close()
+					}()
+					return preContentSSEResponse(pr), nil
+				},
+			}
+
+			cfg := &config.Config{RunMode: config.RunModeSimple}
+			cfg.Default.RateMultiplier = 1
+			cfg.Gateway.MaxAccountSwitches = 3
+			cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
+			cfg.Gateway.OpenAIScheduler.StickyEscapeTTFTMs = stickyEscapeThresholdMs
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+
+			billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billingCache.Stop)
+			gateway := service.NewOpenAIGatewayService(
+				repo, usageRepo, nil, nil, nil, nil, stickyCache, cfg, nil, nil,
+				service.NewBillingService(cfg, nil), nil, billingCache, upstream,
+				&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+			)
+			cache := &concurrencyCacheMock{
+				acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+			}
+			h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(cache), billingCache, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
+
+			apiKey := &service.APIKey{
+				ID: 9302, GroupID: &groupID,
+				User:  &service.User{ID: 9303, Status: service.StatusActive},
+				Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowMessagesDispatch: true},
+			}
+
+			var capturedOpsTTFT int64
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
+				c.Next()
+				capturedOpsTTFT, _ = getContextInt64(c, service.OpsTimeToFirstTokenMsKey)
+			})
+			ep.register(router, h)
+
+			// Request 1: fails on Account 1 after attempt1Delay, succeeds on Account 2 after attempt2Delay.
+			rec1 := httptest.NewRecorder()
+			req1 := httptest.NewRequest(http.MethodPost, ep.path, bytes.NewBufferString(ep.body))
+			req1.Header.Set("Content-Type", "application/json")
+			req1.Header.Set("session_id", "sess-e2e-"+ep.name)
+			router.ServeHTTP(rec1, req1)
+			require.Equal(t, http.StatusOK, rec1.Code, "body: %s", rec1.Body.String())
+			require.Equal(t, 2, upstream.calls(), "expected failover from account 1 to account 2")
+
+			var log1 *service.UsageLog
+			select {
+			case log1 = <-usageRepo.created:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for UsageLog")
+			}
+			upstream.mu.Lock()
+			require.Len(t, upstream.hits, 2)
+			firstHitAccount, winnerAccount := upstream.hits[0], upstream.hits[1]
+			upstream.mu.Unlock()
+			require.NotEqual(t, firstHitAccount, winnerAccount, "failover must switch to a different account")
+
+			minExpectedE2EMs := int((attempt1Delay + attempt2Delay).Milliseconds()) - 15
+			require.Equal(t, winnerAccount, log1.AccountID)
+			require.NotNil(t, log1.DurationMs)
+			require.GreaterOrEqual(t, *log1.DurationMs, minExpectedE2EMs, "usage_logs duration_ms must reflect full E2E duration")
+			require.NotNil(t, log1.FirstTokenMs)
+			require.GreaterOrEqual(t, *log1.FirstTokenMs, minExpectedE2EMs, "usage_logs first_token_ms must reflect preAttemptMs + singleAttemptTTFT")
+			require.GreaterOrEqual(t, capturedOpsTTFT, int64(minExpectedE2EMs), "OpsTimeToFirstTokenMsKey must match E2E TTFT")
+
+			// Request 2 with the same sticky session must NOT escape winnerAccount under StickyEscapeTTFTMs=100ms,
+			// proving ReportOpenAIAccountScheduleResult received winnerAccount's single-attempt TTFT (~20ms), not E2E (~180ms).
+			rec2 := httptest.NewRecorder()
+			req2 := httptest.NewRequest(http.MethodPost, ep.path, bytes.NewBufferString(ep.body))
+			req2.Header.Set("Content-Type", "application/json")
+			req2.Header.Set("session_id", "sess-e2e-"+ep.name)
+			router.ServeHTTP(rec2, req2)
+			require.Equal(t, http.StatusOK, rec2.Code)
+			require.Equal(t, 3, upstream.calls())
+			upstream.mu.Lock()
+			thirdHitAccount := upstream.hits[2]
+			upstream.mu.Unlock()
+			require.Equal(t, winnerAccount, thirdHitAccount, "winnerAccount must keep sticky binding when single-attempt TTFT < threshold")
+			require.Equal(t, int64(1), gateway.SnapshotOpenAIAccountSchedulerMetrics().StickySessionHitTotal,
+				"scheduler TTFT EWMA must not be polluted by failover E2E TTFT")
+		})
+	}
+}
