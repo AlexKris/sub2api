@@ -1140,7 +1140,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
 		if err == nil && result != nil && result.FirstTokenMs != nil {
-			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(openAIE2ETTFTMs(requestStart, forwardStart, *result.FirstTokenMs)))
 		}
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
@@ -1148,12 +1148,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if res == nil {
 				return
 			}
-			stampOpenAIRequestedReasoningEffort(res, c)
+			usageRes := openAIUsageResultWithE2ETiming(res, requestStart, forwardStart)
+			stampOpenAIRequestedReasoningEffort(usageRes, c)
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
 			requestPayloadHash := getRequestPayloadHash()
 			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
+			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, usageRes)
 			// 池请求按选中平台计量 user×platform 配额（尝试 ctx 携带 resolved 平台）；
 			// 非池保持准入语义不变。
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -1162,10 +1163,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-			channelUsageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, res.UpstreamModel)
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
+			channelUsageFields := clientRequestedUsageFields(c, attemptPolicy.Mapping, reqModel, usageRes.UpstreamModel)
+			h.submitOpenAIUsageRecordTask(c.Request.Context(), usageRes, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-					Result:             res,
+					Result:             usageRes,
 					APIKey:             apiKey,
 					User:               apiKey.User,
 					Account:            account,
@@ -1848,7 +1849,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, responseLatencyMs)
 		if err == nil && result != nil && result.FirstTokenMs != nil {
-			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
+			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(openAIE2ETTFTMs(requestStart, forwardStart, *result.FirstTokenMs)))
 		}
 		// Forward 与错误一起返回的部分结果：流中断/客户端断开排水前上游已计量的
 		// usage 照常入账，避免上游已产生消耗的请求完全漏记（#5148，对齐 anthropic
@@ -1857,12 +1858,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			if res == nil {
 				return
 			}
-			stampOpenAIRequestedReasoningEffort(res, c)
+			usageRes := openAIUsageResultWithE2ETiming(res, requestStart, forwardStart)
+			stampOpenAIRequestedReasoningEffort(usageRes, c)
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
 			requestPayloadHash := service.HashUsageRequestPayload(body)
 			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
+			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, usageRes)
 			// 池请求按选中平台计量 user×platform 配额（尝试 ctx 携带 resolved 平台）；
 			// 非池保持准入语义不变。
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -1871,10 +1873,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 			sessionID := service.ExtractClientSessionID(c)
 			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-			channelUsageFields := clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, res.UpstreamModel)
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
+			channelUsageFields := clientRequestedUsageFields(c, attemptPolicyMsg.Mapping, reqModel, usageRes.UpstreamModel)
+			h.submitOpenAIUsageRecordTask(c.Request.Context(), usageRes, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-					Result:             res,
+					Result:             usageRes,
 					APIKey:             apiKey,
 					User:               apiKey.User,
 					Account:            account,
@@ -4900,6 +4902,27 @@ func openAIForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForwa
 		}
 	}
 	return false
+}
+
+func openAIE2ETTFTMs(requestStart, forwardStart time.Time, attemptTTFTMs int) int {
+	return max(0, int(forwardStart.Sub(requestStart).Milliseconds())) + attemptTTFTMs
+}
+
+func openAIUsageResultWithE2ETiming(
+	res *service.OpenAIForwardResult,
+	requestStart time.Time,
+	forwardStart time.Time,
+) *service.OpenAIForwardResult {
+	if res == nil {
+		return nil
+	}
+	usageRes := *res
+	usageRes.Duration = time.Since(requestStart)
+	if res.FirstTokenMs != nil {
+		e2eTTFT := openAIE2ETTFTMs(requestStart, forwardStart, *res.FirstTokenMs)
+		usageRes.FirstTokenMs = &e2eTTFT
+	}
+	return &usageRes
 }
 
 func openAIForwardMayFailover(c *gin.Context, writerSizeBeforeForward int, failoverErr *service.UpstreamFailoverError) bool {
