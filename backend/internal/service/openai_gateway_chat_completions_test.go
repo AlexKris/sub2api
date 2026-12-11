@@ -1875,3 +1875,173 @@ func TestGPT61SolOnlyChatFallbackRejectsToolsAndDisabledReasoning(t *testing.T) 
 		}
 	}
 }
+
+func TestHandleChatStreamingResponse_SmallBodyStagesPreludeAndFailsOverOnOverload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const createdEvent = "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\",\"output\":[]}}\n\n"
+	cases := []struct {
+		name      string
+		failEvent string
+	}{
+		{
+			name:      "response_failed_server_is_overloaded",
+			failEvent: "data: {\"type\":\"response.failed\",\"sequence_number\":3,\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}\n\n",
+		},
+		{
+			name:      "error_event_server_is_overloaded",
+			failEvent: "data: {\"type\":\"error\",\"sequence_number\":3,\"error\":{\"type\":\"server_error\",\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			account := &Account{ID: 8801, Name: "oauth-chat-failover", Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"req-overload-1"}},
+				Body:       io.NopCloser(strings.NewReader(createdEvent + tc.failEvent)),
+			}
+
+			// Small body (<64KB): silent refusal detector is disabled, yet prelude must still be held.
+			result, err := svc.handleChatStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now(), 128)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.Nil(t, result)
+			require.False(t, c.Writer.Written(), "must not flush HTTP 200 SSE headers before semantic output")
+			require.Empty(t, rec.Body.String())
+		})
+	}
+}
+
+func TestHandleChatStreamingResponse_SmallBodySuppressesPreOutputKeepaliveAndAllowsFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+
+	cfg := &config.Config{}
+	cfg.Gateway.StreamKeepaliveInterval = 1 // 1s keepalive ticker
+	svc := &OpenAIGatewayService{cfg: cfg}
+	account := &Account{ID: 8802, Name: "oauth-chat-keepalive", Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = io.WriteString(pw, "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\",\"output\":[]}}\n\n")
+		// Wait past one keepalive tick without emitting semantic output, then emit 503 overload.
+		time.Sleep(1200 * time.Millisecond)
+		_, _ = io.WriteString(pw, "data: {\"type\":\"response.failed\",\"sequence_number\":3,\"response\":{\"id\":\"resp_ka\",\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded.\"}}}\n\n")
+		_ = pw.Close()
+	}()
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"req-ka-1"}},
+		Body:       pr,
+	}
+
+	result, err := svc.handleChatStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now(), 128)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Nil(t, result)
+	require.False(t, c.Writer.Written(), "keepalive must not commit HTTP 200 headers before semantic output")
+	require.Empty(t, rec.Body.String())
+}
+
+func TestHandleChatStreamingResponse_PreservesRoleOrderAndSemanticTTFT(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const createdEvent = "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_ttft\",\"object\":\"response\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\",\"output\":[]}}\n\n"
+	const completedEvent = "data: {\"type\":\"response.completed\",\"sequence_number\":9,\"response\":{\"id\":\"resp_ttft\",\"object\":\"response\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n"
+
+	cases := []struct {
+		name             string
+		deltaEvents      string
+		expectTTFT       bool
+		expectSecondJSON string
+	}{
+		{
+			name:             "text_delta",
+			deltaEvents:      "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n",
+			expectTTFT:       true,
+			expectSecondJSON: `"content":"hello"`,
+		},
+		{
+			name:             "reasoning_content_delta",
+			deltaEvents:      "data: {\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":1,\"output_index\":0,\"summary_index\":0,\"delta\":\"thinking\"}\n\n",
+			expectTTFT:       true,
+			expectSecondJSON: `"reasoning_content":"thinking"`,
+		},
+		{
+			name: "tool_calls_delta",
+			deltaEvents: "data: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n" +
+				"data: {\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":2,\"output_index\":0,\"delta\":\"{\\\"q\\\":1}\"}\n\n",
+			expectTTFT:       true,
+			expectSecondJSON: `"tool_calls":[`,
+		},
+		{
+			name:             "legitimate_empty_response_with_usage",
+			deltaEvents:      "",
+			expectTTFT:       false,
+			expectSecondJSON: `"finish_reason":"stop"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+
+			const preDeltaDelay = 60 * time.Millisecond
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(pw, createdEvent)
+				time.Sleep(preDeltaDelay)
+				if tc.deltaEvents != "" {
+					_, _ = io.WriteString(pw, tc.deltaEvents)
+				}
+				_, _ = io.WriteString(pw, completedEvent)
+				_ = pw.Close()
+			}()
+
+			svc := &OpenAIGatewayService{cfg: &config.Config{}}
+			account := &Account{ID: 8803, Name: "oauth-chat-normal", Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "x-request-id": []string{"req-ttft-1"}},
+				Body:       pr,
+			}
+
+			result, err := svc.handleChatStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now(), 128)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			var dataLines []string
+			for _, line := range strings.Split(rec.Body.String(), "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					dataLines = append(dataLines, strings.TrimPrefix(line, "data: "))
+				}
+			}
+			require.GreaterOrEqual(t, len(dataLines), 3, "body: %s", rec.Body.String())
+			require.Equal(t, "assistant", gjson.Get(dataLines[0], "choices.0.delta.role").String(), "role: assistant chunk must lead stream")
+			require.Contains(t, dataLines[1], tc.expectSecondJSON)
+			require.Equal(t, "[DONE]", dataLines[len(dataLines)-1])
+
+			if tc.expectTTFT {
+				require.NotNil(t, result.FirstTokenMs)
+				require.GreaterOrEqual(t, *result.FirstTokenMs, int(preDeltaDelay.Milliseconds())-5,
+					"firstTokenMs must reflect semantic delta, not seq 0 response.created")
+			} else {
+				require.Nil(t, result.FirstTokenMs, "makeChatFinishChunk empty content pointer must not record fake TTFT")
+			}
+		})
+	}
+}
