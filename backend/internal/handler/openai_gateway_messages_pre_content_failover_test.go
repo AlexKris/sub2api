@@ -458,11 +458,12 @@ func TestOpenAIHTTPFailover_RecordsE2EUsageTimingWhileKeepingSingleAttemptSchedu
 						}()
 						return preContentSSEResponse(pr), nil
 					}
-					// Attempt 2 (and sticky Request 2) emits semantic output quickly after attempt2Delay.
+					// Attempt 2 (and sticky Request 2) emits its response after attempt2Delay so all
+					// 3 HTTP entrypoints record a positive single-attempt TTFT well below the escape threshold.
 					pr, pw := io.Pipe()
 					go func() {
-						_, _ = io.WriteString(pw, preContentHandlerCreated)
 						time.Sleep(attempt2Delay)
+						_, _ = io.WriteString(pw, preContentHandlerCreated)
 						_, _ = io.WriteString(pw, `data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`+"\n\n")
 						_, _ = io.WriteString(pw, `data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"ok"}`+"\n\n")
 						_, _ = io.WriteString(pw, `data: {"type":"response.completed","response":{"id":"resp_ok","object":"response","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}`+"\n\n")
